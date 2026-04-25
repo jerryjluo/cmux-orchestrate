@@ -41,6 +41,16 @@ This discipline is what keeps worker contexts fresh and the orchestrator's reaso
 
 A task can spawn followup tasks; the orchestrator picks them up automatically from the queue and decides when to dispatch them.
 
+### Three documents at the run level
+
+Distinct, non-overlapping responsibilities:
+
+- **`spec.md`** — the **full, immutable intent**. The authoritative description of what the user wants. Written once at run start. Sources: conversation context, a Notion/docs URL, a markdown file, or (for trivial requests) just the headline. The orchestrator and every worker treat this as ground truth.
+- **`plan.md`** — the orchestrator's **evolving task graph**. References `spec.md` as the source of intent. Updated whenever the plan changes. Re-read after every `coord-wait`.
+- **`run.json`** — metadata + a one-line headline. Mostly for the script's own bookkeeping.
+
+The split matters: a fresh orchestrator (after a crash) can re-read `spec.md` to know what was wanted, then re-read `plan.md` to know where things stood.
+
 ### Filesystem is the source of truth
 
 All state lives in `~/.cmux-coord/<run-id>/`. The orchestrator and workers communicate exclusively through files. No in-memory shared state. This makes the system crash-safe and inspectable.
@@ -60,21 +70,32 @@ The orchestrator does not busy-loop. The pattern is:
 
 ## Workflow
 
-### Step 1: Initialize the run
+### Step 1: Initialize the run and capture intent
 
-To start, run:
+Initialize:
 
 ```bash
-coord-init "<one-line description of the user request>"
+coord-init "<headline>" [--spec-file <path>] [--spec-stdin]
 ```
 
-This creates `~/.cmux-coord/<run-id>/`, snapshots the base branch, and prints the `run-id`. `cd` into the run directory so subsequent `coord-*` commands resolve naturally.
+This creates `~/.cmux-coord/<run-id>/` with `run.json`, an empty `workflow.json`, an evolving `plan.md` skeleton, and a run-level `spec.md`. `cd` into the run directory; subsequent `coord-*` commands assume this cwd.
 
-Refuse to start if the base repo has uncommitted changes (the script enforces this; pass `--force` only if the user explicitly says to).
+The script refuses to start if the base repo has uncommitted changes (override with `--force` only if the user explicitly says to).
+
+**Then build `spec.md` from the right source.** This is the immutable intent, written once. Choose the source:
+
+| Source | How to populate `spec.md` |
+|---|---|
+| Current conversation | Synthesize the relevant intent and write it via the Write tool |
+| Notion / docs URL | Fetch via the appropriate MCP, paste the content into `spec.md` |
+| Existing markdown file | Pass `--spec-file <path>` to `coord-init` (preferred) or copy the file's contents in afterward |
+| Trivial single-line request | Leave the stub; the headline alone may be enough |
+
+The spec should capture: goals, constraints, what's explicitly **out of scope**, deadlines or quality bars, and any background that informs decisions. After writing it, treat it as read-only — refer to it, don't revise it. If the user changes their mind mid-run, write a `# Addendum` section at the bottom rather than mutating the original intent.
 
 ### Step 2: Plan and write task specs
 
-Write `plan.md` in the run directory. This is the orchestrator's memory aid — re-read it after every `coord-wait`. See `assets/task-spec-template.md` for the spec format and `references/examples.md` for worked examples.
+Now write the task graph in `plan.md`. The plan should reference `spec.md` rather than restating it — it's the *how*, not the *what*. Re-read `plan.md` after every `coord-wait`. See `assets/task-spec-template.md` for individual task spec format and `references/examples.md` for worked examples.
 
 For each task, create a directory and a spec:
 

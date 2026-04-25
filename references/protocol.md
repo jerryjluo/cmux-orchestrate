@@ -6,14 +6,15 @@ Full file layouts, schemas, and command syntax for cmux-orchestrate.
 
 ```
 ~/.cmux-coord/<run-id>/
-  run.json                # immutable run metadata
+  run.json                # immutable run metadata + headline
+  spec.md                 # immutable run-level intent (full description of what the user wants)
+  plan.md                 # orchestrator's evolving task graph; references spec.md
   workflow.json           # mutable: task and worktree state
-  plan.md                 # orchestrator's memory aid; human-readable
   events.log              # append-only event stream (text)
   .last-wait-cursor       # byte offset into events.log; managed by coord-wait
   run-summary.md          # written by coord-finalize
   tasks/<task-id>/
-    spec.md               # IN: orchestrator-authored
+    spec.md               # IN: per-task spec (orchestrator-authored)
     pane.json             # IN: orchestrator-written after spawn
     status.json           # OUT: worker heartbeat
     events.jsonl          # OUT: worker-written breadcrumbs (optional)
@@ -21,6 +22,12 @@ Full file layouts, schemas, and command syntax for cmux-orchestrate.
     result.json           # OUT: worker-written structured result
     done                  # OUT: empty marker; atomic mv = "task is committed"
 ```
+
+**Two layers of `spec.md`** — distinguish them by path:
+- `~/.cmux-coord/<run-id>/spec.md` — the **run-level** spec (immutable intent for the whole run)
+- `~/.cmux-coord/<run-id>/tasks/<task-id>/spec.md` — a **task-level** spec (the input to one worker)
+
+Per-task specs typically reference the run-level spec when relevant context is needed.
 
 Worktrees live OUTSIDE the coord dir, as siblings of the user's repo:
 
