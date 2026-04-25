@@ -1,0 +1,233 @@
+# Worked Examples
+
+Three end-to-end runs illustrating typical orchestrator flows.
+
+## Example 1: Pure parallel — "summarize each .md file in this directory"
+
+User request: *"For each .md file in this directory, write a one-paragraph summary, then assemble them into a single overview."*
+
+Decomposition: N read-only summarization tasks (parallelizable) + 1 dependent assembly task.
+
+### Orchestrator's actions
+
+```bash
+coord-init "summarize all markdown files and produce overview"
+cd ~/.cmux-coord/run-<id>/
+
+# Find the files (read-only operation; orchestrator can do this directly)
+ls *.md
+
+# For each file, write a spec
+mkdir -p tasks/task-1 tasks/task-2 tasks/task-3
+cat > tasks/task-1/spec.md <<'EOF'
+---
+worktree: none
+---
+# Task: summarize README.md
+Read README.md in the base repo. Write a one-paragraph summary
+to summary.md. No code changes.
+EOF
+# ... similar for task-2, task-3
+
+# Update plan.md
+cat >> plan.md <<'EOF'
+## Tasks
+- task-1: summarize README.md — worktree none — QUEUED
+- task-2: summarize ARCHITECTURE.md — worktree none — QUEUED
+- task-3: summarize CONTRIBUTING.md — worktree none — QUEUED
+- task-4: combine summaries into OVERVIEW — worktree none — depends on 1, 2, 3 — QUEUED
+EOF
+
+# Dispatch the parallel batch
+coord-spawn task-1
+coord-spawn task-2
+coord-spawn task-3
+
+# Wait for them
+coord-wait
+# Output may be: task-completed task=task-1 / task-completed task=task-2 / ...
+
+# Read each summary
+coord-summary task-1
+coord-summary task-2
+coord-summary task-3
+
+# Write the dependent assembly spec
+cat > tasks/task-4/spec.md <<'EOF'
+---
+worktree: none
+---
+# Task: combine summaries
+Read the summary.md files from tasks 1-3 (paths listed below).
+Produce a combined OVERVIEW summary.md.
+EOF
+
+# Update plan.md to mark 1-3 done, dispatch 4
+coord-spawn task-4
+coord-wait
+
+coord-summary task-4
+coord-finalize
+```
+
+Key patterns:
+- `worktree: none` for all tasks (read-only)
+- Parallelism limited by the cap of 3 (would need to batch if > 3 files)
+- Dependent task waits for all three to complete before dispatching
+
+## Example 2: Sequential pipeline on one worktree — "implement, test, polish"
+
+User request: *"Implement a JWT middleware, write tests for it, then polish the docs."*
+
+Decomposition: 3 tasks, all on the same worktree, run sequentially.
+
+### Orchestrator's actions
+
+```bash
+coord-init "implement JWT middleware with tests and docs"
+cd ~/.cmux-coord/run-<id>/
+
+# Create the worktree up front
+coord-worktree create feature-jwt
+
+# Plan
+cat >> plan.md <<'EOF'
+## Worktrees
+- feature-jwt (active) — JWT middleware work
+
+## Tasks
+- task-1: scaffold JWT middleware — worktree feature-jwt — RUNNING
+- task-2: write tests — worktree feature-jwt — depends on 1 — QUEUED
+- task-3: update docs — worktree feature-jwt — depends on 2 — QUEUED
+EOF
+
+# Spec for task-1
+mkdir -p tasks/task-1
+cat > tasks/task-1/spec.md <<'EOF'
+---
+worktree: feature-jwt
+---
+# Task: implement JWT validation middleware
+Add a Express middleware that validates JWT tokens against env JWT_SECRET.
+Reject requests with missing or invalid tokens. Commit on the worktree branch.
+EOF
+
+coord-spawn task-1
+coord-wait
+# wait for task-1 to complete
+
+coord-summary task-1
+# read what was implemented to inform the test spec
+
+# Spec for task-2 (now writable with knowledge of task-1's outputs)
+mkdir -p tasks/task-2
+cat > tasks/task-2/spec.md <<'EOF'
+---
+worktree: feature-jwt
+---
+# Task: write tests for JWT middleware
+Read src/middleware/auth.ts (committed in task-1). Add tests for:
+- valid token passes through
+- missing token returns 401
+- invalid signature returns 401
+- expired token returns 401
+Commit on the worktree branch.
+EOF
+
+coord-spawn task-2
+coord-wait
+coord-summary task-2
+
+# Spec for task-3, dispatch, wait
+mkdir -p tasks/task-3
+cat > tasks/task-3/spec.md <<'EOF'
+---
+worktree: feature-jwt
+---
+# Task: update docs for JWT middleware
+Add a section to docs/auth.md describing the new JWT middleware,
+its env requirements, and how it integrates. Commit on the worktree branch.
+EOF
+coord-spawn task-3
+coord-wait
+coord-summary task-3
+
+# All three tasks landed cleanly on feature-jwt; merge
+coord-worktree merge feature-jwt
+
+coord-finalize
+```
+
+Key patterns:
+- One worktree, three sequential tasks (single-writer enforcement makes this natural)
+- Each task's spec references prior task outputs by path
+- Merge happens immediately after the last task on the worktree completes
+- If merge had conflicted, would have dispatched a merge task
+
+## Example 3: Dynamic followups — "investigate flaky test"
+
+User request: *"Investigate why test/api/users.test.ts is flaky and fix it."*
+
+Decomposition: starts as one investigation task; followups are spawned dynamically based on findings.
+
+### Orchestrator's actions
+
+```bash
+coord-init "investigate and fix flaky users.test.ts"
+cd ~/.cmux-coord/run-<id>/
+
+# Initial investigation task: read-only, no worktree yet
+mkdir -p tasks/task-1
+cat > tasks/task-1/spec.md <<'EOF'
+---
+worktree: none
+---
+# Task: investigate flaky test
+Read test/api/users.test.ts and the code paths it exercises.
+Run the test 20 times: `npx vitest run test/api/users.test.ts --repeat=20`.
+Identify why it's flaky. Write findings to summary.md.
+
+In result.json.followups, propose the next concrete task(s) needed to fix the issue.
+EOF
+
+coord-spawn task-1
+coord-wait
+
+# Read findings
+coord-summary task-1
+# Suppose findings: "Test races on shared state in the in-memory user store. Need to reset between tests."
+
+# task-1's result.json.followups proposes:
+#   { spec: "tasks/task-2/spec.md", reason: "fix the test to reset shared state" }
+# The followup spec was already written by task-1 to tasks/task-2/spec.md.
+
+# Read the proposed spec
+cat tasks/task-2/spec.md
+
+# Decide to dispatch (could also edit the spec, dedupe, or skip)
+coord-spawn task-2
+coord-wait
+
+coord-summary task-2
+
+# task-2's result.json reports success and may propose more (e.g., investigate other tests for the same pattern)
+# Decide based on cost/benefit.
+
+# When the queue is empty and the user's request is satisfied:
+coord-worktree merge fix-flaky-users-test  # if task-2 created this worktree
+coord-finalize
+```
+
+Key patterns:
+- The first task is read-only investigation; it writes followup specs based on findings
+- The orchestrator reviews followups before dispatching (dedup, refine, or skip)
+- Worktrees are created lazily — only when a task that edits code runs
+- Dynamic — the task graph isn't planned upfront; it grows based on results
+
+## Anti-patterns to avoid
+
+- **Don't run two tasks on the same worktree concurrently.** Single-writer enforcement will refuse it. Sequence them with `coord-wait` between dispatches.
+- **Don't skip `coord-wait` between dependent tasks.** Even if a task's `done` marker arrives quickly, you must `coord-wait` to update workflow.json state.
+- **Don't write specs that reference upstream outputs that don't exist yet.** A task spec should reference real, written paths from completed upstream tasks.
+- **Don't push or amend the base branch directly.** Only `coord-worktree merge` mutates the base.
+- **Don't read files in the user's repo to "help" — write a task spec instead.** The orchestrator's job is delegation, not investigation.

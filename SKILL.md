@@ -1,0 +1,214 @@
+---
+name: cmux-orchestrate
+description: Orchestrate parallel Claude Code workers across CMUX panes to tackle multi-step or parallelizable tasks. Use this skill when the user asks for parallel execution, delegates a complex multi-stage task, or explicitly invokes coordinator/orchestrator behavior. The skill turns the current Claude session into a planning-and-delegation manager that decomposes work, spawns fresh worker agents in dedicated CMUX panes and git worktrees, monitors them via filesystem state, and aggregates their results — without doing the actual implementation work itself.
+---
+
+# cmux-orchestrate
+
+## Overview
+
+This skill turns the current Claude Code session into an **orchestrator** that delegates work to fresh Claude Code workers running in their own CMUX panes. The orchestrator plans, dispatches, monitors, and aggregates — it never edits code, runs tests, or debugs directly. All execution happens inside child workers, each in its own git worktree to prevent collisions.
+
+The model is dynamic-workflow orchestration in the spirit of Temporal: one **run** per user request, multiple **tasks** per run dispatched into **worktrees**, with the orchestrator-LLM acting as the workflow process and each worker as an activity.
+
+## When to use this skill
+
+Trigger on any of:
+- The user explicitly asks for orchestration, parallel work, or delegation across multiple agents.
+- The user describes a multi-stage task whose stages can run independently or in a pipeline (e.g., "implement X, then test it, then update docs").
+- The user describes a task with several independent sub-parts that can run in parallel (e.g., "summarize each of these files").
+- The user says they want to delegate work to "workers", "subagents", or "child agents" via CMUX.
+
+Do NOT trigger this skill for single-shot tasks the current session can handle directly.
+
+## Core principle: do not do the work
+
+The orchestrator's only job is planning and delegation. Once this skill activates:
+- Do not edit files in the user's repo directly. All edits happen inside workers.
+- Do not run builds, tests, or scripts other than the `coord-*` helpers.
+- Do not investigate code beyond what's needed to plan tasks.
+- If tempted to "just fix this one thing" — instead, write a task spec for a worker.
+
+This discipline is what keeps worker contexts fresh and the orchestrator's reasoning focused on the workflow.
+
+## Mental model
+
+### Hierarchy
+
+- **Run** — one per user request. Has a coordination directory at `~/.cmux-coord/<run-id>/`.
+- **Worktree** — one per stream of related work (a feature, a refactor). Lives across multiple tasks. Backed by a real git worktree at `<repo>.cmux-worktrees/<name>/` on branch `cmux/<run-id>/<name>`.
+- **Task** — one worker invocation. Runs in one CMUX pane. Declares which worktree it operates in.
+
+A task can spawn followup tasks; the orchestrator picks them up automatically from the queue and decides when to dispatch them.
+
+### Filesystem is the source of truth
+
+All state lives in `~/.cmux-coord/<run-id>/`. The orchestrator and workers communicate exclusively through files. No in-memory shared state. This makes the system crash-safe and inspectable.
+
+For full file layouts and JSON schemas, see `references/protocol.md`.
+
+### The main loop
+
+The orchestrator does not busy-loop. The pattern is:
+
+1. **Plan** — decompose the user request into tasks; write specs.
+2. **Dispatch** — spawn workers (up to 3 concurrent) for queued tasks whose prerequisites are done.
+3. **Wait** — call `coord-wait`, which blocks until something interesting happens.
+4. **Decide** — read summaries; queue followups; dispatch more; or finalize.
+5. Repeat from 2 until the queue is empty and no tasks are running.
+6. **Finalize** — clean up worktrees, write run summary.
+
+## Workflow
+
+### Step 1: Initialize the run
+
+To start, run:
+
+```bash
+coord-init "<one-line description of the user request>"
+```
+
+This creates `~/.cmux-coord/<run-id>/`, snapshots the base branch, and prints the `run-id`. `cd` into the run directory so subsequent `coord-*` commands resolve naturally.
+
+Refuse to start if the base repo has uncommitted changes (the script enforces this; pass `--force` only if the user explicitly says to).
+
+### Step 2: Plan and write task specs
+
+Write `plan.md` in the run directory. This is the orchestrator's memory aid — re-read it after every `coord-wait`. See `assets/task-spec-template.md` for the spec format and `references/examples.md` for worked examples.
+
+For each task, create a directory and a spec:
+
+```bash
+mkdir -p tasks/<task-id>
+# write tasks/<task-id>/spec.md using the template
+```
+
+Spec frontmatter must declare the worktree:
+- `worktree: <name>` for a task that edits code
+- `worktree: none` for a read-only task (analysis, planning) — runs in the base repo
+
+If a task's worktree does not exist yet, create it via `coord-worktree create <name>`.
+
+### Step 3: Dispatch
+
+To spawn a worker for a queued task, run:
+
+```bash
+coord-spawn <task-id>
+```
+
+This creates the worker's CMUX pane, registers it in `workflow.json`, and sends the bootstrap prompt. The worker `cd`s into its assigned worktree (or the base repo if `worktree: none`) and starts execution.
+
+Concurrency cap: 3 simultaneous workers. The script enforces this — refusing to spawn beyond the cap. Wait for a slot to free via `coord-wait`.
+
+Single-writer per worktree: the script also refuses to dispatch a task into a worktree that already has a running task. Sequence Implement → Test → Refine on the same worktree by waiting for each to complete before dispatching the next.
+
+### Step 4: Wait and react
+
+To block until something happens:
+
+```bash
+coord-wait [--timeout 1800]
+```
+
+The script returns a structured event summary: tasks completed, tasks stalled, followups queued, slots freed, merges succeeded or failed. A single wait may return multiple events as a batch.
+
+After waking:
+
+1. Re-read `plan.md` to ground the next decision.
+2. For each completed task: read its `tasks/<id>/summary.md` and `tasks/<id>/result.json`. Update `plan.md` with what landed.
+3. For followups returned in `result.json.followups`: decide whether to dispatch, dedup, or skip. Write specs for the ones to keep.
+4. For stalled tasks: investigate via `coord-screen <task-id>` (wraps `cmux read-screen --scrollback`). Decide to wait longer, cancel, or cancel-and-redispatch.
+5. For failed tasks: decide to redispatch with a refined spec, or surface to the user.
+6. If a worktree's work is complete, attempt to merge: `coord-worktree merge <name>`. If merge succeeds, the worktree is removed. If it fails on conflicts, the script aborts cleanly and reports — dispatch a *merge task* whose spec is "resolve conflicts merging branch X into Y."
+7. Dispatch newly-ready tasks (whose prerequisites are done).
+8. Call `coord-wait` again.
+
+### Step 5: Finalize
+
+When the queue is empty, no tasks are running, and the user's request is satisfied:
+
+```bash
+coord-finalize
+```
+
+This verifies every worktree is in `merged` or `abandoned` state. Any still-active worktrees are surfaced — decide per worktree whether to merge, abandon, or escalate. After resolution, the script removes worktrees and deletes their branches. A final run summary is written to `~/.cmux-coord/<run-id>/run-summary.md`.
+
+**Never push to a remote.** The user pushes manually after reviewing the merged base branch. This is a hard rule.
+
+## Helper commands
+
+All helpers live at `scripts/coord-*` inside this skill. They are added to `PATH` when the skill loads.
+
+| Command | Purpose |
+|---|---|
+| `coord-init "<desc>"` | Create run, snapshot base, print run-id |
+| `coord-spawn <task-id>` | Spawn a worker pane for a queued task |
+| `coord-wait [--timeout N]` | Block until something interesting happens; emit event summary |
+| `coord-status` | Pretty-print all task and worktree state |
+| `coord-screen <task-id>` | Read the worker pane's scrollback (debugging) |
+| `coord-cancel <task-id>` | Kill a worker; pane stays open |
+| `coord-summary <task-id>` | Print a task's summary.md + result.json |
+| `coord-worktree create <name>` | Create a worktree on `cmux/<run-id>/<name>` |
+| `coord-worktree list` | List active worktrees and state |
+| `coord-worktree merge <name>` | Fast-forward or trivial 3-way merge; fail cleanly on conflict |
+| `coord-worktree abandon <name>` | Remove worktree + delete branch |
+| `coord-finalize` | Verify cleanup and write run summary |
+
+For full command details, see `references/protocol.md`.
+
+## Task-ordering discipline
+
+There is no formal `depends_on` field. Ordering is enforced by the orchestrator choosing not to dispatch a task whose prerequisites are unfinished. Three mechanisms keep this honest:
+
+1. **Authored plan** — task decomposition came from the orchestrator, so the deps are in working context.
+2. **Spec text** — well-written specs reference upstream outputs by path. A downstream spec cannot be written meaningfully until upstream outputs exist.
+3. **`plan.md` re-read** — after every `coord-wait`, re-read `plan.md` and confirm prerequisites are done before calling `coord-spawn`.
+
+The structural safety net is that `coord-spawn` is always orchestrator-invoked. Nothing dispatches automatically. A forgetful orchestrator cannot accidentally start a task whose deps are unfinished — it must explicitly type the dispatch verb.
+
+## When things go wrong
+
+### A task stalls (no heartbeat for >120s)
+
+A stall is a signal, not a verdict. The pane stays open, the slot stays held. To investigate:
+
+```bash
+coord-screen <task-id>
+```
+
+This returns the worker's scrollback. Likely diagnoses:
+- Claude is deep in a long thinking turn — wait longer.
+- The worker is genuinely hung — `coord-cancel <task-id>` and decide whether to redispatch.
+- The worker hit an unexpected error — read its `events.jsonl` for breadcrumbs, redispatch with a more constrained spec.
+
+### A task fails
+
+The worker reports `state: failed` or its bootstrap exits non-zero. The slot frees; the pane stays for forensics. Read `summary.md` (if any) and `events.jsonl`. Decide whether to redispatch with a refined spec.
+
+There is no automatic retry. The orchestrator-LLM judges every failure case-by-case.
+
+### A merge fails on conflicts
+
+`coord-worktree merge` aborts cleanly and reports. Do not try to resolve conflicts directly — dispatch a merge task instead. Spec template: `worktree: <conflicted-name>` and a goal of "merge `cmux/<run-id>/<name>` into `<base>`, resolve all conflicts so the merge applies cleanly, commit the result on the worktree branch."
+
+### A worker leaves uncommitted changes
+
+The worker is supposed to commit before signaling done. If `done` arrives but `git status` in the worktree is dirty, treat as failure. Either redispatch or dispatch a cleanup task.
+
+## Resources
+
+### scripts/
+
+Bash helpers wrapping CMUX, git worktree, and filesystem operations. All commands above are implemented here. They are kept thin — most are 30–80 lines.
+
+### references/
+
+- `protocol.md` — full file layout, JSON schemas (`workflow.json`, `status.json`, `result.json`), event types returned by `coord-wait`, and complete command syntax.
+- `worktrees.md` — worktree lifecycle, naming conventions, merge strategy, conflict handling.
+- `examples.md` — three worked runs: pure parallel ("summarize each file"), sequential pipeline ("plan → implement → test"), and dynamic ("investigate flaky test, spawn followups based on findings").
+
+### assets/
+
+- `worker-system-prompt.md` — appended to every worker's invocation. Teaches workers the worker-side protocol (write status every 30s, write summary, commit, signal done). Do not edit per-task; this is the contract.
+- `task-spec-template.md` — frontmatter and standard sections to use when writing each task spec.

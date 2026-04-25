@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# coord-wait [--timeout N]
+# Reconcile workflow state, then block until coord-wakeup or timeout.
+# Emit a structured summary of events that occurred since the previous wait.
+
+set -euo pipefail
+
+TIMEOUT=1800
+if [[ "${1:-}" == "--timeout" && -n "${2:-}" ]]; then
+  TIMEOUT="$2"
+fi
+
+RUN_DIR="${COORD_RUN_DIR:-$PWD}"
+WORKFLOW="$RUN_DIR/workflow.json"
+EVENTS_LOG="$RUN_DIR/events.log"
+CURSOR_FILE="$RUN_DIR/.last-wait-cursor"
+
+[[ -f "$WORKFLOW" ]] || { echo "error: not a run dir: $RUN_DIR" >&2; exit 1; }
+
+STALL_THRESHOLD=120
+
+# Portable epoch parser for ISO-8601 UTC (Z suffix)
+iso_to_epoch() {
+  local iso="$1"
+  # macOS BSD date
+  if date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$iso" "+%s" >/dev/null 2>&1; then
+    date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$iso" "+%s"
+  else
+    # GNU date fallback
+    date -u -d "$iso" "+%s"
+  fi
+}
+
+log_event() {
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$EVENTS_LOG"
+}
+
+reconcile() {
+  local NOW
+  NOW="$(date -u +%s)"
+
+  local TIDS
+  TIDS="$(jq -r '.tasks | to_entries[] | select(.value.state == "running" or .value.state == "stalled" or .value.state == "starting") | .key' "$WORKFLOW")"
+
+  local tid old_state status_state new_state updated age done_marker
+  for tid in $TIDS; do
+    local TASK_DIR="$RUN_DIR/tasks/$tid"
+    done_marker="$TASK_DIR/done"
+    old_state="$(jq -r --arg t "$tid" '.tasks[$t].state' "$WORKFLOW")"
+    new_state="$old_state"
+
+    if [[ -f "$done_marker" ]]; then
+      if [[ -f "$TASK_DIR/status.json" ]]; then
+        status_state="$(jq -r '.state // "done"' "$TASK_DIR/status.json")"
+      else
+        status_state="done"
+      fi
+      if [[ "$status_state" == "failed" ]]; then
+        new_state="failed"
+      else
+        new_state="done"
+      fi
+    elif [[ -f "$TASK_DIR/status.json" ]]; then
+      updated="$(jq -r '.updated_at // ""' "$TASK_DIR/status.json")"
+      status_state="$(jq -r '.state // "running"' "$TASK_DIR/status.json")"
+      if [[ "$status_state" == "failed" ]]; then
+        new_state="failed"
+      elif [[ -n "$updated" ]]; then
+        local upd_epoch
+        upd_epoch="$(iso_to_epoch "$updated" 2>/dev/null || echo "$NOW")"
+        age=$((NOW - upd_epoch))
+        if [[ "$age" -gt "$STALL_THRESHOLD" ]]; then
+          new_state="stalled"
+        else
+          new_state="running"
+        fi
+      fi
+    fi
+
+    if [[ "$new_state" != "$old_state" ]]; then
+      jq --arg t "$tid" --arg s "$new_state" '.tasks[$t].state = $s' "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
+
+      case "$new_state" in
+        done)
+          log_event "task-completed task=$tid"
+          ;;
+        failed)
+          log_event "task-failed task=$tid"
+          ;;
+        stalled)
+          local sid
+          sid="$(jq -r --arg t "$tid" '.tasks[$t].surface_id // ""' "$WORKFLOW")"
+          [[ -n "$sid" ]] && cmux notify --surface "$sid" --title "Worker stalled: $tid" --body "No heartbeat in >${STALL_THRESHOLD}s" >/dev/null 2>&1 || true
+          log_event "task-stalled task=$tid age=${age}s"
+          ;;
+        running)
+          log_event "task-resumed task=$tid"
+          ;;
+      esac
+    fi
+  done
+}
+
+emit_new_events() {
+  local cursor size
+  cursor="$(cat "$CURSOR_FILE" 2>/dev/null || echo 0)"
+  size="$(wc -c < "$EVENTS_LOG" | tr -d ' ')"
+
+  if [[ "$size" -gt "$cursor" ]]; then
+    local n=$((size - cursor))
+    tail -c "$n" "$EVENTS_LOG"
+    echo "$size" > "$CURSOR_FILE"
+    return 0
+  fi
+  return 1
+}
+
+# 1. Reconcile up front
+reconcile
+
+# 2. If new events already exist, emit and return
+if emit_new_events; then
+  exit 0
+fi
+
+# 3. Block on coord-wakeup signal
+cmux wait-for coord-wakeup --timeout "$TIMEOUT" >/dev/null 2>&1 || true
+
+# 4. Reconcile again
+reconcile
+
+# 5. Emit whatever appeared
+if ! emit_new_events; then
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) wait-timeout no new events"
+fi

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# coord-spawn <task-id>
+# Spawn a worker pane for a task whose spec.md exists in tasks/<task-id>/.
+# Reads worktree from spec frontmatter, ensures worktree exists, opens a CMUX
+# split, sends bootstrap, registers pane.json, marks task running.
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "usage: coord-spawn <task-id>" >&2
+  exit 2
+fi
+
+TASK_ID="$1"
+RUN_DIR="${COORD_RUN_DIR:-$PWD}"
+TASK_DIR="$RUN_DIR/tasks/$TASK_ID"
+SPEC="$TASK_DIR/spec.md"
+WORKFLOW="$RUN_DIR/workflow.json"
+
+[[ -f "$RUN_DIR/run.json" ]] || { echo "error: not a run dir (no run.json): $RUN_DIR" >&2; exit 1; }
+[[ -f "$SPEC" ]] || { echo "error: spec not found: $SPEC" >&2; exit 1; }
+
+CONCURRENCY_CAP="$(jq -r '.concurrency_cap' "$RUN_DIR/run.json")"
+BASE_REPO_PATH="$(jq -r '.base_repo_path' "$RUN_DIR/run.json")"
+RUN_ID="$(jq -r '.run_id' "$RUN_DIR/run.json")"
+
+# Concurrency check
+RUNNING_COUNT="$(jq '[.tasks[] | select(.state == "running")] | length' "$WORKFLOW")"
+if [[ "$RUNNING_COUNT" -ge "$CONCURRENCY_CAP" ]]; then
+  echo "error: concurrency cap reached ($RUNNING_COUNT/$CONCURRENCY_CAP); coord-wait until a slot frees" >&2
+  exit 1
+fi
+
+# Parse worktree from frontmatter (between leading --- and next ---)
+WORKTREE="$(awk '/^---$/{c++; next} c==1 && /^worktree:/{sub(/^worktree:[[:space:]]*/, ""); print; exit}' "$SPEC")"
+WORKTREE="${WORKTREE:-none}"
+
+# Single-writer-per-worktree check
+if [[ "$WORKTREE" != "none" ]]; then
+  CONFLICT="$(jq -r --arg w "$WORKTREE" '[.tasks[] | select(.state == "running" and .worktree == $w)] | length' "$WORKFLOW")"
+  if [[ "$CONFLICT" -gt 0 ]]; then
+    echo "error: another running task already targets worktree '$WORKTREE'" >&2
+    exit 1
+  fi
+fi
+
+# Ensure worktree exists if needed
+if [[ "$WORKTREE" != "none" ]]; then
+  EXISTING="$(jq -r --arg w "$WORKTREE" '.worktrees[$w] // empty' "$WORKFLOW")"
+  if [[ -z "$EXISTING" ]]; then
+    echo "info: worktree '$WORKTREE' not yet created; creating it" >&2
+    "$(dirname "$0")/coord-worktree" create "$WORKTREE"
+  fi
+  WORKTREE_PATH="$(jq -r --arg w "$WORKTREE" '.worktrees[$w].path' "$WORKFLOW")"
+else
+  WORKTREE_PATH="$BASE_REPO_PATH"
+fi
+
+# Open a new split (the new surface becomes the focused one)
+cmux new-split right >/dev/null
+
+# Find the focused/newest surface in the current workspace
+SURFACE_ID="$(cmux list-surfaces --json | jq -r '[.surfaces[]?] | sort_by(.created_at // "") | last.id')"
+if [[ -z "$SURFACE_ID" || "$SURFACE_ID" == "null" ]]; then
+  echo "error: could not determine new surface id" >&2
+  exit 1
+fi
+
+STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Write pane.json
+jq -n \
+  --arg surface_id "$SURFACE_ID" \
+  --arg started_at "$STARTED_AT" \
+  --arg worktree "$WORKTREE" \
+  --arg worktree_path "$WORKTREE_PATH" \
+  '{surface_id: $surface_id, started_at: $started_at, worktree: $worktree, worktree_path: $worktree_path}' \
+  > "$TASK_DIR/pane.json"
+
+# Initial status.json
+jq -n \
+  --arg state "starting" \
+  --arg updated_at "$STARTED_AT" \
+  '{state: $state, progress: 0, message: "spawned", updated_at: $updated_at}' \
+  > "$TASK_DIR/status.json"
+
+# Update workflow.json
+jq --arg t "$TASK_ID" \
+   --arg s "running" \
+   --arg sid "$SURFACE_ID" \
+   --arg w "$WORKTREE" \
+   --arg started "$STARTED_AT" \
+   '.tasks[$t] = ((.tasks[$t] // {}) + {state: $s, surface_id: $sid, worktree: $w, started_at: $started})' \
+   "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
+
+# Send bootstrap into the new pane
+SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+BOOTSTRAP_CMD="export COORD_RUN_DIR='$RUN_DIR' COORD_TASK_ID='$TASK_ID' COORD_SCRIPTS_DIR='$SCRIPTS_DIR'; '$SCRIPTS_DIR/coord-worker-init' '$RUN_DIR' '$TASK_ID'"
+cmux send-surface --surface "$SURFACE_ID" "$BOOTSTRAP_CMD" >/dev/null
+cmux send-key-surface --surface "$SURFACE_ID" enter >/dev/null
+
+# Log event
+echo "$STARTED_AT task-spawned task=$TASK_ID surface=$SURFACE_ID worktree=$WORKTREE" >> "$RUN_DIR/events.log"
+
+# Wake any blocked coord-wait
+cmux wait-for -S coord-wakeup >/dev/null 2>&1 || true
+
+echo "Spawned $TASK_ID on $SURFACE_ID (worktree: $WORKTREE)"

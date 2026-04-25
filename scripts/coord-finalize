@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# coord-finalize
+# Verify all worktrees are merged or abandoned, write run-summary.md, and exit.
+
+set -euo pipefail
+
+RUN_DIR="${COORD_RUN_DIR:-$PWD}"
+WORKFLOW="$RUN_DIR/workflow.json"
+RUN_JSON="$RUN_DIR/run.json"
+
+[[ -f "$WORKFLOW" ]] || { echo "error: not a run dir: $RUN_DIR" >&2; exit 1; }
+
+# Refuse if any tasks are still running
+RUNNING_TASKS="$(jq -r '[.tasks | to_entries[] | select(.value.state == "running" or .value.state == "stalled" or .value.state == "starting") | .key] | .[]' "$WORKFLOW")"
+if [[ -n "$RUNNING_TASKS" ]]; then
+  echo "error: tasks still running or stalled:" >&2
+  echo "$RUNNING_TASKS" | sed 's/^/  /' >&2
+  echo "cancel or wait for completion before finalize" >&2
+  exit 1
+fi
+
+# Refuse if any worktrees are not merged or abandoned
+UNRESOLVED="$(jq -r '[.worktrees | to_entries[] | select(.value.state != "merged" and .value.state != "abandoned") | "\(.key) (\(.value.state))"] | .[]' "$WORKFLOW")"
+if [[ -n "$UNRESOLVED" ]]; then
+  echo "error: unresolved worktrees:" >&2
+  echo "$UNRESOLVED" | sed 's/^/  /' >&2
+  echo "merge or abandon each worktree before finalize" >&2
+  exit 1
+fi
+
+SUMMARY="$RUN_DIR/run-summary.md"
+
+{
+  echo "# Run summary: $(jq -r '.run_id' "$RUN_JSON")"
+  echo
+  echo "User request: $(jq -r '.user_request' "$RUN_JSON")"
+  echo
+  echo "Base: $(jq -r '.base_branch' "$RUN_JSON") @ $(jq -r '.base_sha' "$RUN_JSON" | cut -c1-8)"
+  echo "Started: $(jq -r '.created_at' "$RUN_JSON")"
+  echo "Finalized: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo
+  echo "## Tasks"
+  jq -r '.tasks | to_entries[] | "- **\(.key)** (\(.value.state)) — worktree: \(.value.worktree // "none")"' "$WORKFLOW"
+  echo
+  echo "## Worktrees"
+  jq -r '.worktrees | to_entries[] | "- **\(.key)** — \(.value.state) — branch: \(.value.branch)"' "$WORKFLOW"
+  echo
+  echo "## Plan (final)"
+  if [[ -f "$RUN_DIR/plan.md" ]]; then
+    cat "$RUN_DIR/plan.md"
+  fi
+} > "$SUMMARY"
+
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) run-finalized" >> "$RUN_DIR/events.log"
+
+echo "Run finalized."
+echo "  Summary: $SUMMARY"
+echo
+echo "Reminder: nothing has been pushed to a remote. The user pushes manually after reviewing $(jq -r '.base_branch' "$RUN_JSON")."

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# coord-status
+# Pretty-print the current state of the run: tasks (with heartbeat ages) and worktrees.
+
+set -euo pipefail
+
+RUN_DIR="${COORD_RUN_DIR:-$PWD}"
+WORKFLOW="$RUN_DIR/workflow.json"
+RUN_JSON="$RUN_DIR/run.json"
+
+[[ -f "$WORKFLOW" ]] || { echo "error: not a run dir: $RUN_DIR" >&2; exit 1; }
+
+iso_to_epoch() {
+  local iso="$1"
+  if date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$iso" "+%s" >/dev/null 2>&1; then
+    date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$iso" "+%s"
+  else
+    date -u -d "$iso" "+%s"
+  fi
+}
+
+NOW="$(date -u +%s)"
+
+echo "Run:        $(jq -r '.run_id' "$RUN_JSON")"
+echo "Request:    $(jq -r '.user_request' "$RUN_JSON")"
+echo "Base:       $(jq -r '.base_branch' "$RUN_JSON") @ $(jq -r '.base_sha' "$RUN_JSON" | cut -c1-8)"
+echo "Cap:        $(jq -r '.concurrency_cap' "$RUN_JSON") concurrent"
+echo
+
+echo "Worktrees:"
+WT_COUNT="$(jq '.worktrees | length' "$WORKFLOW")"
+if [[ "$WT_COUNT" -eq 0 ]]; then
+  echo "  (none)"
+else
+  jq -r '.worktrees | to_entries[] | "  \(.key)\t\(.value.state)\t\(.value.branch)"' "$WORKFLOW" | column -t -s "$(printf '\t')"
+fi
+echo
+
+echo "Tasks:"
+TASK_COUNT="$(jq '.tasks | length' "$WORKFLOW")"
+if [[ "$TASK_COUNT" -eq 0 ]]; then
+  echo "  (none)"
+  exit 0
+fi
+
+# Iterate tasks; for active ones, compute heartbeat age
+jq -r '.tasks | to_entries[] | "\(.key)|\(.value.state)|\(.value.worktree // "none")|\(.value.surface_id // "")"' "$WORKFLOW" | while IFS='|' read -r tid state worktree sid; do
+  age=""
+  msg=""
+  if [[ "$state" == "running" || "$state" == "stalled" || "$state" == "starting" ]]; then
+    if [[ -f "$RUN_DIR/tasks/$tid/status.json" ]]; then
+      updated="$(jq -r '.updated_at // ""' "$RUN_DIR/tasks/$tid/status.json")"
+      msg="$(jq -r '.message // ""' "$RUN_DIR/tasks/$tid/status.json")"
+      if [[ -n "$updated" ]]; then
+        upd_epoch="$(iso_to_epoch "$updated" 2>/dev/null || echo "$NOW")"
+        age="$((NOW - upd_epoch))s"
+      fi
+    fi
+  fi
+  printf "  %-12s  %-9s  %-16s  surface=%-10s  hb=%-6s  %s\n" "$tid" "$state" "$worktree" "$sid" "$age" "$msg"
+done

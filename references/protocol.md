@@ -1,0 +1,224 @@
+# Protocol Reference
+
+Full file layouts, schemas, and command syntax for cmux-orchestrate.
+
+## Coordination directory layout
+
+```
+~/.cmux-coord/<run-id>/
+  run.json                # immutable run metadata
+  workflow.json           # mutable: task and worktree state
+  plan.md                 # orchestrator's memory aid; human-readable
+  events.log              # append-only event stream (text)
+  .last-wait-cursor       # byte offset into events.log; managed by coord-wait
+  run-summary.md          # written by coord-finalize
+  tasks/<task-id>/
+    spec.md               # IN: orchestrator-authored
+    pane.json             # IN: orchestrator-written after spawn
+    status.json           # OUT: worker heartbeat
+    events.jsonl          # OUT: worker-written breadcrumbs (optional)
+    summary.md            # OUT: worker-written summary
+    result.json           # OUT: worker-written structured result
+    done                  # OUT: empty marker; atomic mv = "task is committed"
+```
+
+Worktrees live OUTSIDE the coord dir, as siblings of the user's repo:
+
+```
+<base-repo-path>.cmux-worktrees/<worktree-name>/
+```
+
+## JSON schemas
+
+### `run.json` (immutable after coord-init)
+
+```json
+{
+  "run_id": "run-20260425T203012Z-a3f2",
+  "user_request": "...",
+  "base_branch": "main",
+  "base_sha": "abc123...",
+  "base_repo_path": "/Users/jerry/code/myproject",
+  "created_at": "2026-04-25T20:30:12Z",
+  "concurrency_cap": 3
+}
+```
+
+### `workflow.json` (mutated by coord-* commands)
+
+```json
+{
+  "worktrees": {
+    "<name>": {
+      "branch": "cmux/<run-id>/<name>",
+      "path": "/abs/path/to/worktree",
+      "created_at": "...",
+      "state": "active | ready-to-merge | merged | abandoned",
+      "merged_at": "...",
+      "conflict": false
+    }
+  },
+  "tasks": {
+    "<task-id>": {
+      "state": "queued | starting | running | stalled | done | failed | cancelled",
+      "worktree": "<name> | none",
+      "surface_id": "...",
+      "started_at": "...",
+      "ended_at": "...",
+      "queued_by": "<task-id>",
+      "cancelled_at": "..."
+    }
+  }
+}
+```
+
+Task `state` lifecycle:
+
+```
+queued → starting → running ↔ stalled → done | failed | cancelled
+```
+
+### `pane.json` (per task; written by coord-spawn)
+
+```json
+{
+  "surface_id": "surface:7",
+  "started_at": "...",
+  "worktree": "feature-auth",
+  "worktree_path": "/abs/path/to/worktree"
+}
+```
+
+### `status.json` (per task; written by worker)
+
+```json
+{
+  "state": "starting | running | blocked | done | failed",
+  "progress": 0.0,
+  "message": "free-form short string",
+  "updated_at": "ISO-8601 UTC"
+}
+```
+
+The background heartbeat in `coord-worker-init` refreshes `updated_at` every 30s. The worker may also update `state`, `progress`, or `message` from inside Claude (via Bash) when meaningful transitions happen.
+
+### `result.json` (per task; written by worker before signaling done)
+
+```json
+{
+  "status": "success | failed",
+  "summary": "one-line summary",
+  "files_changed": ["path/to/file.ts", "..."],
+  "followups": [
+    {
+      "spec": "tasks/<new-task-id>/spec.md",
+      "reason": "why this followup exists"
+    }
+  ],
+  "error": "only if status=failed"
+}
+```
+
+Workers declare followups by writing **new task spec files** under a chosen task-id and listing them in `followups[].spec`. The orchestrator picks them up on the next `coord-wait`.
+
+## Events log format
+
+`events.log` is append-only plain text. Each line:
+
+```
+<ISO-8601 UTC>  <event-type>  key=value [key=value ...]
+```
+
+Event types:
+
+| Event | Emitted by | Trigger |
+|---|---|---|
+| `run-initialized` | `coord-init` | Run created |
+| `task-spawned` | `coord-spawn` | Worker pane created |
+| `task-resumed` | `coord-wait` | Task transitioned `stalled → running` |
+| `task-stalled` | `coord-wait` | Heartbeat age > 120s |
+| `task-completed` | `coord-wait` | `done` marker observed; final state ≠ failed |
+| `task-failed` | `coord-wait` | `done` marker observed; status.json `state == "failed"` |
+| `task-cancelled` | `coord-cancel` | Operator cancelled |
+| `worktree-created` | `coord-worktree create` | Worktree added |
+| `worktree-merged` | `coord-worktree merge` | Clean merge |
+| `worktree-merge-conflict` | `coord-worktree merge` | Merge aborted on conflicts |
+| `worktree-abandoned` | `coord-worktree abandon` | Worktree removed without merge |
+| `run-finalized` | `coord-finalize` | Run closed |
+
+`coord-wait` returns events that have appeared since the previous wait (tracked via `.last-wait-cursor`).
+
+## Command reference
+
+### Run lifecycle
+
+```
+coord-init "<user-request>" [--force]
+  Create a new run dir under ~/.cmux-coord/<run-id>/.
+  Refuses if base repo is dirty (override with --force).
+
+coord-status
+  Pretty-print run, worktrees, and tasks (with heartbeat ages).
+
+coord-finalize
+  Verify all tasks ended and worktrees resolved; write run-summary.md.
+```
+
+### Tasks
+
+```
+coord-spawn <task-id>
+  Spawn a worker for a task whose spec.md exists in tasks/<task-id>/.
+  Reads worktree from spec frontmatter; creates the worktree if missing.
+  Refuses if concurrency cap would be exceeded or single-writer is violated.
+
+coord-wait [--timeout <seconds>]
+  Reconcile state, then block until coord-wakeup or timeout.
+  Emit events that have appeared since the last wait.
+
+coord-summary <task-id>
+  Print a task's summary.md and result.json.
+
+coord-screen <task-id> [--lines N]
+  Read the worker pane's scrollback for debugging.
+
+coord-cancel <task-id>
+  Send Ctrl-C twice to the worker pane; mark task cancelled.
+```
+
+### Worktrees
+
+```
+coord-worktree create <name> [--from <ref>]
+  git worktree add at <repo>.cmux-worktrees/<name> on branch cmux/<run-id>/<name>.
+
+coord-worktree list
+  List all worktrees and their states.
+
+coord-worktree merge <name> [--into <branch>]
+  Attempt fast-forward / trivial 3-way merge into the base branch.
+  On clean success: worktree removed, branch deleted, state=merged.
+  On conflict: merge aborted, state=ready-to-merge with conflict=true. Dispatch a merge task.
+
+coord-worktree abandon <name>
+  Force-remove worktree and delete branch without merging.
+```
+
+## Cwd convention
+
+All `coord-*` commands accept the run dir via the `COORD_RUN_DIR` env var, falling back to the current working directory. After `coord-init`, `cd` into the printed run dir and stay there for the rest of the session.
+
+## Concurrency and safety
+
+- **Concurrency cap:** 3. Refused at `coord-spawn` time.
+- **Single-writer per worktree:** at most one running task per worktree. Refused at `coord-spawn` time.
+- **Atomic done:** workers always write `done` last via `mv` of a temp file, so observation of `done` implies all other artifacts are also flushed.
+- **Atomic JSON:** all `workflow.json` mutations write to `workflow.json.tmp` then `mv`. There is no inter-process locking — assume scripts run serially from the orchestrator (which is true given the orchestrator is one process).
+- **Wakeup signal:** every state-changing command sends `cmux wait-for -S coord-wakeup` so any blocked `coord-wait` returns promptly.
+
+## Failure modes worth knowing
+
+- **Worker exits without writing result.json.** `coord-worker-init`'s EXIT trap synthesizes a failed `result.json` and a `done` marker. Treat as failure.
+- **Worker leaves uncommitted changes.** Not auto-detected by the script — but you should check before merging. Read `result.json.files_changed` and `git status` in the worktree.
+- **Surface ID changes if the user closes a pane.** `coord-screen` and `coord-cancel` will fail; redispatch as a fresh task.
+- **Heartbeat staleness during a long Claude tool-use turn.** If Claude is in a multi-minute thinking turn, the background heartbeat in the worker keeps `updated_at` fresh, so the orchestrator should not see false stalls. If a stall does fire, `coord-screen` will show what's happening.

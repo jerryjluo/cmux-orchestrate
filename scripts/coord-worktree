@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# coord-worktree <create|list|merge|abandon> [args...]
+
+set -euo pipefail
+
+RUN_DIR="${COORD_RUN_DIR:-$PWD}"
+RUN_JSON="$RUN_DIR/run.json"
+WORKFLOW="$RUN_DIR/workflow.json"
+
+[[ -f "$RUN_JSON" ]] || { echo "error: not a run dir: $RUN_DIR" >&2; exit 1; }
+
+RUN_ID="$(jq -r '.run_id' "$RUN_JSON")"
+BASE_BRANCH="$(jq -r '.base_branch' "$RUN_JSON")"
+BASE_REPO="$(jq -r '.base_repo_path' "$RUN_JSON")"
+
+log_event() {
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$RUN_DIR/events.log"
+  cmux wait-for -S coord-wakeup >/dev/null 2>&1 || true
+}
+
+cmd_create() {
+  local name="$1"
+  local from="${2:-$BASE_BRANCH}"
+
+  local existing
+  existing="$(jq -r --arg w "$name" '.worktrees[$w] // empty' "$WORKFLOW")"
+  if [[ -n "$existing" ]]; then
+    echo "error: worktree '$name' already exists" >&2; exit 1
+  fi
+
+  local branch="cmux/${RUN_ID}/${name}"
+  local path="${BASE_REPO}.cmux-worktrees/${name}"
+
+  mkdir -p "$(dirname "$path")"
+  git -C "$BASE_REPO" worktree add "$path" -b "$branch" "$from"
+
+  jq --arg w "$name" \
+     --arg branch "$branch" \
+     --arg path "$path" \
+     --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+     '.worktrees[$w] = {branch: $branch, path: $path, created_at: $created_at, state: "active"}' \
+     "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
+
+  log_event "worktree-created name=$name branch=$branch"
+  echo "Created worktree '$name' at $path on branch $branch"
+}
+
+cmd_list() {
+  local count
+  count="$(jq '.worktrees | length' "$WORKFLOW")"
+  if [[ "$count" -eq 0 ]]; then
+    echo "(no worktrees)"
+    return
+  fi
+  jq -r '.worktrees | to_entries[] | "\(.key)\t\(.value.state)\t\(.value.branch)\t\(.value.path)"' "$WORKFLOW" | column -t -s "$(printf '\t')"
+}
+
+cmd_merge() {
+  local name="$1"
+  local into="${2:-$BASE_BRANCH}"
+  if [[ "$2" == "--into" && -n "${3:-}" ]]; then into="$3"; fi
+
+  local existing
+  existing="$(jq -r --arg w "$name" '.worktrees[$w] // empty' "$WORKFLOW")"
+  [[ -n "$existing" ]] || { echo "error: no worktree '$name'" >&2; exit 1; }
+
+  local branch path
+  branch="$(jq -r --arg w "$name" '.worktrees[$w].branch' "$WORKFLOW")"
+  path="$(jq -r --arg w "$name" '.worktrees[$w].path' "$WORKFLOW")"
+
+  # Refuse if any running task is still in this worktree
+  local running
+  running="$(jq -r --arg w "$name" '[.tasks[] | select(.state == "running" and .worktree == $w)] | length' "$WORKFLOW")"
+  [[ "$running" -eq 0 ]] || { echo "error: $running running task(s) still using worktree '$name'" >&2; exit 1; }
+
+  # Snapshot of base; restore on conflict abort
+  local saved_branch
+  saved_branch="$(git -C "$BASE_REPO" branch --show-current)"
+
+  git -C "$BASE_REPO" checkout "$into" >/dev/null 2>&1
+  if git -C "$BASE_REPO" merge --no-edit --no-ff "$branch" >/dev/null 2>&1; then
+    # Successful merge — clean up
+    git -C "$BASE_REPO" worktree remove "$path" >/dev/null 2>&1 || rm -rf "$path"
+    git -C "$BASE_REPO" branch -D "$branch" >/dev/null 2>&1 || true
+    [[ -n "$saved_branch" ]] && git -C "$BASE_REPO" checkout "$saved_branch" >/dev/null 2>&1 || true
+
+    jq --arg w "$name" --arg merged_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+       '.worktrees[$w].state = "merged" | .worktrees[$w].merged_at = $merged_at' \
+       "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
+
+    log_event "worktree-merged name=$name into=$into"
+    echo "Merged worktree '$name' into $into; worktree and branch removed"
+  else
+    # Conflict — abort cleanly
+    git -C "$BASE_REPO" merge --abort >/dev/null 2>&1 || true
+    [[ -n "$saved_branch" ]] && git -C "$BASE_REPO" checkout "$saved_branch" >/dev/null 2>&1 || true
+
+    jq --arg w "$name" '.worktrees[$w].state = "ready-to-merge" | .worktrees[$w].conflict = true' \
+       "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
+
+    log_event "worktree-merge-conflict name=$name into=$into"
+    echo "error: merge conflict for '$name' into $into; merge aborted, branch unchanged" >&2
+    echo "hint: dispatch a merge task to resolve conflicts on the branch, then retry coord-worktree merge" >&2
+    exit 2
+  fi
+}
+
+cmd_abandon() {
+  local name="$1"
+  local existing
+  existing="$(jq -r --arg w "$name" '.worktrees[$w] // empty' "$WORKFLOW")"
+  [[ -n "$existing" ]] || { echo "error: no worktree '$name'" >&2; exit 1; }
+
+  local branch path
+  branch="$(jq -r --arg w "$name" '.worktrees[$w].branch' "$WORKFLOW")"
+  path="$(jq -r --arg w "$name" '.worktrees[$w].path' "$WORKFLOW")"
+
+  git -C "$BASE_REPO" worktree remove --force "$path" >/dev/null 2>&1 || rm -rf "$path"
+  git -C "$BASE_REPO" branch -D "$branch" >/dev/null 2>&1 || true
+
+  jq --arg w "$name" '.worktrees[$w].state = "abandoned"' \
+     "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
+
+  log_event "worktree-abandoned name=$name"
+  echo "Abandoned worktree '$name'"
+}
+
+if [[ $# -lt 1 ]]; then
+  echo "usage: coord-worktree <create|list|merge|abandon> [args...]" >&2
+  exit 2
+fi
+
+action="$1"; shift
+case "$action" in
+  create)   [[ $# -ge 1 ]] || { echo "usage: coord-worktree create <name> [--from <ref>]" >&2; exit 2; }
+            from="${BASE_BRANCH}"
+            name="$1"; shift
+            if [[ "${1:-}" == "--from" && -n "${2:-}" ]]; then from="$2"; fi
+            cmd_create "$name" "$from" ;;
+  list)     cmd_list ;;
+  merge)    [[ $# -ge 1 ]] || { echo "usage: coord-worktree merge <name> [--into <branch>]" >&2; exit 2; }
+            cmd_merge "$@" ;;
+  abandon)  [[ $# -ge 1 ]] || { echo "usage: coord-worktree abandon <name>" >&2; exit 2; }
+            cmd_abandon "$1" ;;
+  *)        echo "unknown action: $action" >&2; exit 2 ;;
+esac

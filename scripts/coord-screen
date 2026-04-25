@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# coord-screen <task-id> [--lines N]
+# Read the worker's pane scrollback. Useful for debugging stalled or
+# unexpectedly-behaving workers.
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "usage: coord-screen <task-id> [--lines N]" >&2
+  exit 2
+fi
+
+TASK_ID="$1"
+shift
+LINES_FLAG=()
+if [[ "${1:-}" == "--lines" && -n "${2:-}" ]]; then
+  LINES_FLAG=(--lines "$2")
+fi
+
+RUN_DIR="${COORD_RUN_DIR:-$PWD}"
+PANE_JSON="$RUN_DIR/tasks/$TASK_ID/pane.json"
+
+[[ -f "$PANE_JSON" ]] || { echo "error: no pane.json for $TASK_ID" >&2; exit 1; }
+
+SURFACE_ID="$(jq -r '.surface_id' "$PANE_JSON")"
+cmux read-screen --surface "$SURFACE_ID" --scrollback "${LINES_FLAG[@]}"

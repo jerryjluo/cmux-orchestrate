@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# coord-worker-init <run-dir> <task-id>
+# Runs first inside a worker pane. Parses spec frontmatter, cd's into the
+# assigned worktree, starts a heartbeat, sets a done-trap, and execs claude
+# with the combined system prompt + spec as input.
+
+set -euo pipefail
+
+if [[ $# -lt 2 ]]; then
+  echo "usage: coord-worker-init <run-dir> <task-id>" >&2
+  exit 2
+fi
+
+RUN_DIR="$1"
+TASK_ID="$2"
+TASK_DIR="$RUN_DIR/tasks/$TASK_ID"
+SPEC="$TASK_DIR/spec.md"
+RUN_JSON="$RUN_DIR/run.json"
+
+[[ -f "$SPEC" ]] || { echo "fatal: spec not found at $SPEC" >&2; exit 1; }
+
+# Resolve worktree path from pane.json (set by coord-spawn)
+WORKTREE_PATH="$(jq -r '.worktree_path' "$TASK_DIR/pane.json")"
+WORKTREE_NAME="$(jq -r '.worktree' "$TASK_DIR/pane.json")"
+
+cd "$WORKTREE_PATH"
+
+# Resolve scripts dir (this script's location)
+SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPTS_DIR/.." && pwd)"
+WORKER_PROMPT="$SKILL_DIR/assets/worker-system-prompt.md"
+
+# Initial status
+write_status() {
+  local state="$1"
+  local message="${2:-}"
+  jq -n \
+    --arg state "$state" \
+    --arg msg "$message" \
+    --arg upd "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{state: $state, message: $msg, updated_at: $upd}' \
+    > "$TASK_DIR/.status.tmp" && mv "$TASK_DIR/.status.tmp" "$TASK_DIR/status.json"
+}
+
+write_status "running" "worker initialized in $WORKTREE_PATH"
+
+# Background heartbeat: every 30s, refresh updated_at on status.json
+(
+  while sleep 30; do
+    if [[ -f "$TASK_DIR/status.json" ]]; then
+      jq --arg upd "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.updated_at = $upd' "$TASK_DIR/status.json" \
+        > "$TASK_DIR/.status.tmp" 2>/dev/null && mv "$TASK_DIR/.status.tmp" "$TASK_DIR/status.json" 2>/dev/null
+    fi
+  done
+) &
+HEARTBEAT_PID=$!
+
+cleanup() {
+  local exit_code=$?
+  kill "$HEARTBEAT_PID" 2>/dev/null || true
+
+  # If worker didn't write summary/result, mark failed
+  if [[ ! -f "$TASK_DIR/result.json" ]]; then
+    jq -n \
+      --arg status "failed" \
+      --arg reason "worker exited without writing result.json (exit code $exit_code)" \
+      '{status: $status, reason: $reason, files_changed: [], followups: []}' \
+      > "$TASK_DIR/result.json"
+    write_status "failed" "exit $exit_code without result"
+  fi
+
+  # Atomic done marker
+  : > "$TASK_DIR/.done.tmp" && mv "$TASK_DIR/.done.tmp" "$TASK_DIR/done"
+
+  # Wake orchestrator
+  cmux wait-for -S "done-${TASK_ID}" >/dev/null 2>&1 || true
+  cmux wait-for -S coord-wakeup >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Compose the prompt sent to claude
+COMBINED_PROMPT="$(
+  cat "$WORKER_PROMPT"
+  echo
+  echo "---"
+  echo
+  echo "RUN_DIR: $RUN_DIR"
+  echo "TASK_ID: $TASK_ID"
+  echo "TASK_DIR: $TASK_DIR"
+  echo "WORKTREE: $WORKTREE_NAME ($WORKTREE_PATH)"
+  echo
+  echo "## Task spec"
+  echo
+  cat "$SPEC"
+)"
+
+# Hand off to claude. Use -p (one-shot) so the session terminates when done,
+# triggering our trap. Claude's stdout streams into the pane so the human can watch.
+exec claude -p "$COMBINED_PROMPT"

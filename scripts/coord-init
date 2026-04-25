@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# coord-init "<one-line description>"
+# Create a new run directory, snapshot the base branch, and print the run-id.
+# Intended to run from inside the user's git repository.
+
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "usage: coord-init \"<user-request>\" [--force]" >&2
+  exit 2
+fi
+
+USER_REQUEST="$1"
+FORCE=0
+[[ "${2:-}" == "--force" ]] && FORCE=1
+
+# Verify we're inside a git repo
+if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+  echo "error: not inside a git repository" >&2
+  exit 1
+fi
+
+BASE_REPO_PATH="$(git rev-parse --show-toplevel)"
+BASE_BRANCH="$(git -C "$BASE_REPO_PATH" branch --show-current)"
+BASE_SHA="$(git -C "$BASE_REPO_PATH" rev-parse HEAD)"
+
+# Refuse to start on a dirty tree unless --force
+if [[ "$FORCE" -ne 1 ]]; then
+  if ! git -C "$BASE_REPO_PATH" diff --quiet || ! git -C "$BASE_REPO_PATH" diff --cached --quiet; then
+    echo "error: base repo has uncommitted changes; commit or stash, or pass --force" >&2
+    exit 1
+  fi
+fi
+
+# Generate run-id: timestamp + 4 random hex
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+RAND="$(openssl rand -hex 2 2>/dev/null || head -c 4 /dev/urandom | xxd -p)"
+RUN_ID="run-${TS}-${RAND}"
+
+RUN_DIR="${HOME}/.cmux-coord/${RUN_ID}"
+mkdir -p "$RUN_DIR/tasks"
+
+# Initial run.json
+jq -n \
+  --arg run_id "$RUN_ID" \
+  --arg user_request "$USER_REQUEST" \
+  --arg base_branch "$BASE_BRANCH" \
+  --arg base_sha "$BASE_SHA" \
+  --arg base_repo_path "$BASE_REPO_PATH" \
+  --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  '{run_id: $run_id, user_request: $user_request, base_branch: $base_branch, base_sha: $base_sha, base_repo_path: $base_repo_path, created_at: $created_at, concurrency_cap: 3}' \
+  > "$RUN_DIR/run.json"
+
+# Empty workflow.json
+jq -n '{worktrees: {}, tasks: {}}' > "$RUN_DIR/workflow.json"
+
+# Empty events log and cursor
+: > "$RUN_DIR/events.log"
+echo 0 > "$RUN_DIR/.last-wait-cursor"
+
+# Initial plan.md skeleton
+cat > "$RUN_DIR/plan.md" <<EOF
+# Plan for run ${RUN_ID}
+
+User request: ${USER_REQUEST}
+
+Base: ${BASE_BRANCH} @ ${BASE_SHA}
+Base repo: ${BASE_REPO_PATH}
+
+## Worktrees
+(none yet)
+
+## Tasks
+(none yet)
+
+## Dispatch order rationale
+(to be filled in as the plan develops)
+EOF
+
+# Append init event
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) run-initialized run-id=${RUN_ID}" >> "$RUN_DIR/events.log"
+
+echo "Run initialized."
+echo "  run-id:   ${RUN_ID}"
+echo "  run-dir:  ${RUN_DIR}"
+echo "  base:     ${BASE_BRANCH} @ ${BASE_SHA:0:8}"
+echo
+echo "Next: cd ${RUN_DIR} (subsequent coord-* commands assume this cwd)"
