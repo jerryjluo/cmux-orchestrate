@@ -56,13 +56,18 @@ else
   WORKTREE_PATH="$BASE_REPO_PATH"
 fi
 
-# Open a new split (the new surface becomes the focused one)
-cmux new-split right >/dev/null
-
-# Find the focused/newest surface in the current workspace
-SURFACE_ID="$(cmux list-surfaces --json | jq -r '[.surfaces[]?] | sort_by(.created_at // "") | last.id')"
-if [[ -z "$SURFACE_ID" || "$SURFACE_ID" == "null" ]]; then
-  echo "error: could not determine new surface id" >&2
+# Create a fresh terminal pane via the V2 RPC, which returns the new
+# surface_id directly. We use pane.create rather than surface.split because
+# surface.split depends on which surface is focused — if the orchestrator's
+# focused surface is an agent panel (or any non-splittable surface), the
+# split fails with "Surface is not a terminal". pane.create unambiguously
+# makes a fresh terminal pane regardless of what's focused.
+PANE_JSON="$(cmux rpc pane.create '{"direction":"right","type":"terminal"}')"
+SURFACE_ID="$(echo "$PANE_JSON" | jq -r '.surface_id // empty')"
+SURFACE_REF="$(echo "$PANE_JSON" | jq -r '.surface_ref // empty')"
+if [[ -z "$SURFACE_ID" ]]; then
+  echo "error: could not determine new surface id from pane.create RPC" >&2
+  echo "rpc output: $PANE_JSON" >&2
   exit 1
 fi
 
@@ -95,9 +100,24 @@ jq --arg t "$TASK_ID" \
 
 # Send bootstrap into the new pane
 SCRIPTS_DIR="$(cd "$(dirname "$0")" && pwd)"
-BOOTSTRAP_CMD="export COORD_RUN_DIR='$RUN_DIR' COORD_TASK_ID='$TASK_ID' COORD_SCRIPTS_DIR='$SCRIPTS_DIR'; '$SCRIPTS_DIR/coord-worker-init' '$RUN_DIR' '$TASK_ID'"
-cmux send-surface --surface "$SURFACE_ID" "$BOOTSTRAP_CMD" >/dev/null
-cmux send-key-surface --surface "$SURFACE_ID" enter >/dev/null
+# Use `env` so the command is shell-agnostic (works in bash/zsh/fish/sh).
+# `export FOO=bar; cmd` is bash/zsh-only and fails silently in fish.
+BOOTSTRAP_CMD="env COORD_RUN_DIR='$RUN_DIR' COORD_TASK_ID='$TASK_ID' COORD_SCRIPTS_DIR='$SCRIPTS_DIR' '$SCRIPTS_DIR/coord-worker-init' '$RUN_DIR' '$TASK_ID'"
+
+# Brief pause so the fresh shell in the new pane is ready to receive input.
+# Without this, `send` can race the shell startup and the line gets eaten.
+sleep 1
+cmux send --surface "$SURFACE_ID" -- "$BOOTSTRAP_CMD" >/dev/null
+sleep 0.2
+cmux send-key --surface "$SURFACE_ID" enter >/dev/null
+
+# Wait for claude's interactive TUI to load with the prompt, then auto-submit.
+# `claude "<prompt>"` loads the prompt as a draft but does NOT auto-send;
+# without this the worker just sits there with the prompt unsent.
+# Tuning: 8s is enough on this machine for the TUI + auth + prompt rendering.
+# If a worker fails to start consistently, increase this or poll for a TUI marker.
+sleep 8
+cmux send-key --surface "$SURFACE_ID" enter >/dev/null
 
 # Log event
 echo "$STARTED_AT task-spawned task=$TASK_ID surface=$SURFACE_ID worktree=$WORKTREE" >> "$RUN_DIR/events.log"

@@ -22,10 +22,14 @@ cmd_create() {
   local name="$1"
   local from="${2:-$BASE_BRANCH}"
 
-  local existing
-  existing="$(jq -r --arg w "$name" '.worktrees[$w] // empty' "$WORKFLOW")"
-  if [[ -n "$existing" ]]; then
-    echo "error: worktree '$name' already exists" >&2; exit 1
+  local existing_state
+  existing_state="$(jq -r --arg w "$name" '.worktrees[$w].state // empty' "$WORKFLOW")"
+  if [[ -n "$existing_state" && "$existing_state" != "abandoned" && "$existing_state" != "merged" ]]; then
+    echo "error: worktree '$name' already exists (state: $existing_state)" >&2; exit 1
+  fi
+  if [[ "$existing_state" == "abandoned" || "$existing_state" == "merged" ]]; then
+    # Drop the stale entry so we can re-create
+    jq --arg w "$name" 'del(.worktrees[$w])' "$WORKFLOW" > "$WORKFLOW.tmp" && mv "$WORKFLOW.tmp" "$WORKFLOW"
   fi
 
   local branch="cmux/${RUN_ID}/${name}"

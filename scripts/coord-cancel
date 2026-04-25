@@ -20,9 +20,9 @@ WORKFLOW="$RUN_DIR/workflow.json"
 SURFACE_ID="$(jq -r '.surface_id' "$PANE_JSON")"
 
 # Send Ctrl-C twice to interrupt anything running
-cmux send-key-surface --surface "$SURFACE_ID" ctrl+c >/dev/null 2>&1 || true
+cmux send-key --surface "$SURFACE_ID" ctrl+c >/dev/null 2>&1 || true
 sleep 1
-cmux send-key-surface --surface "$SURFACE_ID" ctrl+c >/dev/null 2>&1 || true
+cmux send-key --surface "$SURFACE_ID" ctrl+c >/dev/null 2>&1 || true
 
 # Mark cancelled in workflow.json
 jq --arg t "$TASK_ID" '.tasks[$t].state = "cancelled" | .tasks[$t].cancelled_at = (now | todateiso8601)' \

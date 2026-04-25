@@ -17,6 +17,12 @@ TASK_DIR="$RUN_DIR/tasks/$TASK_ID"
 SPEC="$TASK_DIR/spec.md"
 RUN_JSON="$RUN_DIR/run.json"
 
+# Export so the interactive claude session can reference these from Bash
+# (the worker contract uses $COORD_TASK_DIR to write the done marker).
+export COORD_RUN_DIR="$RUN_DIR"
+export COORD_TASK_ID="$TASK_ID"
+export COORD_TASK_DIR="$TASK_DIR"
+
 [[ -f "$SPEC" ]] || { echo "fatal: spec not found at $SPEC" >&2; exit 1; }
 
 # Resolve worktree path from pane.json (set by coord-spawn)
@@ -94,6 +100,21 @@ COMBINED_PROMPT="$(
   cat "$SPEC"
 )"
 
-# Hand off to claude. Use -p (one-shot) so the session terminates when done,
-# triggering our trap. Claude's stdout streams into the pane so the human can watch.
-exec claude -p "$COMBINED_PROMPT"
+# Hand off to claude in INTERACTIVE mode so the orchestrator (and human) can
+# watch the worker's TUI live in the cmux pane and intervene if needed.
+#
+# Important differences from `claude -p` mode:
+#  - claude does NOT exit on its own. The worker contract instructs the agent
+#    to write result.json AND `touch $TASK_DIR/done` to signal completion.
+#    The orchestrator polls for the `done` marker.
+#  - The EXIT trap above will not fire while claude is alive (we exec'd over
+#    bash). It only fires if the user kills claude. That's fine; the worker
+#    is responsible for its own done-marker.
+#  - --dangerously-skip-permissions is required: the pane is unattended, so
+#    permission prompts would block forever. (Note: --allow-dangerously-skip-
+#    permissions only *enables the option*; it doesn't activate the bypass.)
+#  - --name makes the worker easy to identify in cmux's window/session list.
+exec claude \
+  --dangerously-skip-permissions \
+  --name "worker-$TASK_ID" \
+  "$COMBINED_PROMPT"

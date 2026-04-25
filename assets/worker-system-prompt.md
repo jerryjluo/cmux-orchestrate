@@ -63,9 +63,28 @@ cmux set-status "worker-$COORD_TASK_ID" "writing tests"
 
 ## When done
 
-After committing, writing `summary.md`, and writing `result.json`, simply finish the task as a normal Claude Code session would (e.g., return a final response). The wrapping shell script will detect session exit, write the atomic `done` marker, and signal the orchestrator.
+This Claude Code session runs in **interactive mode** and will not exit on its own. The orchestrator detects task completion by polling for a `done` marker file. So the worker must signal done explicitly:
 
-If the task fails (cannot be completed), still write `summary.md` and `result.json` (with `status: "failed"`) so the orchestrator can read the failure context. Do not silently exit.
+1. Commit all changes.
+2. Write `summary.md`.
+3. Write `result.json`.
+4. **Atomically create the done marker** with Bash:
+
+   ```bash
+   : > "$COORD_TASK_DIR/.done.tmp" && mv "$COORD_TASK_DIR/.done.tmp" "$COORD_TASK_DIR/done"
+   ```
+
+   (`$COORD_TASK_DIR` is set in the worker environment. The `tmp + mv` pattern guarantees the orchestrator never reads a half-written marker.)
+
+5. **Wake the orchestrator** so it doesn't sit blocked in `coord-wait`:
+
+   ```bash
+   cmux wait-for -S coord-wakeup
+   ```
+
+6. Return a brief final response acknowledging the task is finished. **Do not continue editing files or take new actions after step 4.** The pane will linger (claude is still alive) until the orchestrator closes it; treat your work as committed and final.
+
+If the task fails (cannot be completed), still write `summary.md` and `result.json` with `status: "failed"`, then write the done marker as above. The orchestrator needs the marker to unblock either way. Do not silently stop without writing it.
 
 ## Important: scope discipline
 
