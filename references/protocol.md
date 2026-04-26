@@ -147,6 +147,7 @@ Event types:
 | `task-stalled` | `coord wait` | Heartbeat age > 120s |
 | `task-completed` | `coord wait` | `done` marker observed; final state ≠ failed |
 | `task-failed` | `coord wait` | `done` marker observed; status.json `state == "failed"` |
+| `task-orphaned` | `coord wait` / `coord resume` | Task was `running`/`stalled`/`starting` but its cmux surface no longer exists. State flipped to `failed`. |
 | `task-cancelled` | `coord cancel` | Operator cancelled |
 | `worktree-created` | `coord worktree create` | Worktree added |
 | `worktree-merged` | `coord worktree merge` | Clean merge |

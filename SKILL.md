@@ -190,7 +190,7 @@ If the user asks to pick up an earlier run instead of starting a fresh one, do n
    ```bash
    uv run scripts/coord.py resume <run-id>
    ```
-   This validates the run dir, reconciles task state from on-disk evidence (heartbeat age, `done` markers, `status.json`), and prints the run-dir path, base branch, headline, spec/plan locations, tasks grouped by state with heartbeat ages on running/stalled ones, and worktree summary. It does **not** dispatch, cancel, kill panes, or merge.
+   This validates the run dir, reconciles task state from on-disk evidence (heartbeat age, `done` markers, `status.json`) **and from cmux surface existence** — any task whose recorded surface no longer exists in cmux is flipped to `failed` and logged as `task-orphaned`. The briefing then prints the run-dir path, base branch, headline, spec/plan locations, tasks grouped by state with heartbeat ages on running/stalled ones, and worktree summary. It does **not** dispatch, cancel, kill live panes, or merge.
 
 3. Point subsequent commands at the run dir (the briefing prints this line):
    ```bash
@@ -201,7 +201,7 @@ If the user asks to pick up an earlier run instead of starting a fresh one, do n
 
 5. Then continue the normal loop — `coord status` for a fuller picture, `coord screen <task-id>` to investigate any stalled workers (they may simply have aged out their heartbeat because the previous orchestrator crashed, not because the worker is hung), `coord wait` to block on the next event, `coord dispatch` to push new work.
 
-A worker pane that was alive when the previous orchestrator died is probably still alive and writing heartbeats; reconcile will keep it as `running`. A pane that was killed externally will have aged out and show as `stalled` — investigate via `coord screen` before cancelling.
+A worker pane that was alive when the previous orchestrator died will still be writing heartbeats; reconcile keeps it as `running`. A pane that was killed externally — including the common case where cmux itself was restarted — will be detected as a missing surface and flipped to `failed` (event: `task-orphaned`). For an orphaned task, redispatch with the same spec rather than `coord screen` (the pane is gone, so there's nothing to read).
 
 ## Helper commands
 

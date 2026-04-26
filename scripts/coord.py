@@ -516,6 +516,29 @@ def wait(timeout: int) -> None:
         click.echo(f"{now_iso()} wait-timeout no new events")
 
 
+def _surface_alive(surface_id: str) -> bool | None:
+    """Probe whether a cmux surface still exists.
+
+    Returns True if alive, False if cmux reports not_found, None if the
+    state is uncertain (cmux unreachable, timeout). Callers should only
+    mutate task state on a definitive False.
+    """
+    if not surface_id:
+        return None
+    try:
+        result = subprocess.run(
+            ["cmux", "read-screen", "--surface", surface_id, "--lines", "1"],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode == 0:
+        return True
+    if "not_found" in (result.stderr or ""):
+        return False
+    return None
+
+
 def _reconcile(rd: Path) -> None:
     workflow = load_json(rd / "workflow.json")
     now = int(time.time())
@@ -529,25 +552,33 @@ def _reconcile(rd: Path) -> None:
         status_file = td / "status.json"
         new_state = old_state
         age = 0
+        orphaned = False
+
         if done_marker.exists():
             if status_file.exists():
                 status_state = load_json(status_file).get("state", "done")
             else:
                 status_state = "done"
             new_state = "failed" if status_state == "failed" else "done"
-        elif status_file.exists():
-            status = load_json(status_file)
-            status_state = status.get("state", "running")
-            updated = status.get("updated_at")
-            if status_state == "failed":
+        else:
+            surface_id = t.get("surface_id", "")
+            alive = _surface_alive(surface_id) if surface_id else None
+            if alive is False:
                 new_state = "failed"
-            elif updated:
-                try:
-                    upd_epoch = iso_to_epoch(updated)
-                except ValueError:
-                    upd_epoch = now
-                age = now - upd_epoch
-                new_state = "stalled" if age > STALL_THRESHOLD_SECONDS else "running"
+                orphaned = True
+            elif status_file.exists():
+                status = load_json(status_file)
+                status_state = status.get("state", "running")
+                updated = status.get("updated_at")
+                if status_state == "failed":
+                    new_state = "failed"
+                elif updated:
+                    try:
+                        upd_epoch = iso_to_epoch(updated)
+                    except ValueError:
+                        upd_epoch = now
+                    age = now - upd_epoch
+                    new_state = "stalled" if age > STALL_THRESHOLD_SECONDS else "running"
 
         if new_state != old_state:
             t["state"] = new_state
@@ -555,7 +586,13 @@ def _reconcile(rd: Path) -> None:
             if new_state == "done":
                 log_event(rd, f"task-completed task={tid}")
             elif new_state == "failed":
-                log_event(rd, f"task-failed task={tid}")
+                if orphaned:
+                    log_event(
+                        rd,
+                        f"task-orphaned task={tid} surface={t.get('surface_id', '')}",
+                    )
+                else:
+                    log_event(rd, f"task-failed task={tid}")
             elif new_state == "stalled":
                 sid = t.get("surface_id", "")
                 if sid:
