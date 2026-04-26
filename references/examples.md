@@ -2,6 +2,8 @@
 
 Three end-to-end runs illustrating typical orchestrator flows.
 
+> All `coord` invocations below are `uv run scripts/coord.py <subcommand>` from the skill directory. Examples use `COORD_RUN_DIR` to target a specific run, since `uv run scripts/coord.py` requires staying in the skill dir for the relative path to resolve. See `references/protocol.md` for the full cwd convention.
+
 ## Example 1: Pure parallel — "summarize each .md file in this directory"
 
 User request: *"For each .md file in this directory, write a one-paragraph summary, then assemble them into a single overview."*
@@ -11,15 +13,16 @@ Decomposition: N read-only summarization tasks (parallelizable) + 1 dependent as
 ### Orchestrator's actions
 
 ```bash
-coord init "summarize all markdown files and produce overview"
-cd ~/.cmux-coord/run-<id>/
+uv run scripts/coord.py init "summarize all markdown files and produce overview"
+# init prints the run-id; point subsequent commands at it via env var
+export COORD_RUN_DIR=~/.cmux-coord/run-<id>
 
-# Find the files (read-only operation; orchestrator can do this directly)
-ls *.md
+# Find the files (read-only operation; orchestrator can do this directly).
+# Run `cat "$COORD_RUN_DIR/run.json"` to find base_repo_path, then `ls *.md` there.
 
-# Write a spec per file (anywhere convenient — e.g., a staging dir)
-mkdir -p staging
-cat > staging/task-1.md <<'EOF'
+# Write a spec per file (anywhere convenient — e.g., a staging dir under the run)
+mkdir -p "$COORD_RUN_DIR/staging"
+cat > "$COORD_RUN_DIR/staging/task-1.md" <<'EOF'
 ---
 worktree: none
 ---
@@ -30,12 +33,12 @@ EOF
 # ... similar for task-2.md, task-3.md
 
 # Register each spec in the queue
-coord plan add staging/task-1.md
-coord plan add staging/task-2.md
-coord plan add staging/task-3.md
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-1.md"
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-2.md"
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-3.md"
 
 # Update plan.md
-cat >> plan.md <<'EOF'
+cat >> "$COORD_RUN_DIR/plan.md" <<'EOF'
 ## Tasks
 - task-1: summarize README.md — worktree none — QUEUED
 - task-2: summarize ARCHITECTURE.md — worktree none — QUEUED
@@ -44,19 +47,19 @@ cat >> plan.md <<'EOF'
 EOF
 
 # Dispatch the parallel batch (or use --all if no other queued tasks)
-coord dispatch task-1 task-2 task-3
+uv run scripts/coord.py dispatch task-1 task-2 task-3
 
 # Wait for them
-coord wait
+uv run scripts/coord.py wait
 # Output may be: task-completed task=task-1 / task-completed task=task-2 / ...
 
 # Read each summary
-coord summary task-1
-coord summary task-2
-coord summary task-3
+uv run scripts/coord.py summary task-1
+uv run scripts/coord.py summary task-2
+uv run scripts/coord.py summary task-3
 
 # Write the dependent assembly spec
-cat > staging/task-4.md <<'EOF'
+cat > "$COORD_RUN_DIR/staging/task-4.md" <<'EOF'
 ---
 worktree: none
 ---
@@ -64,14 +67,14 @@ worktree: none
 Read the summary.md files from tasks 1-3 (paths listed below).
 Produce a combined OVERVIEW summary.md.
 EOF
-coord plan add staging/task-4.md
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-4.md"
 
 # Update plan.md to mark 1-3 done, dispatch 4
-coord dispatch task-4
-coord wait
+uv run scripts/coord.py dispatch task-4
+uv run scripts/coord.py wait
 
-coord summary task-4
-coord finalize
+uv run scripts/coord.py summary task-4
+uv run scripts/coord.py finalize
 ```
 
 Key patterns:
@@ -88,14 +91,14 @@ Decomposition: 3 tasks, all on the same worktree, run sequentially.
 ### Orchestrator's actions
 
 ```bash
-coord init "implement JWT middleware with tests and docs"
-cd ~/.cmux-coord/run-<id>/
+uv run scripts/coord.py init "implement JWT middleware with tests and docs"
+export COORD_RUN_DIR=~/.cmux-coord/run-<id>
 
 # Create the worktree up front (optional — coord dispatch will do it lazily)
-coord worktree create feature-jwt
+uv run scripts/coord.py worktree create feature-jwt
 
 # Plan
-cat >> plan.md <<'EOF'
+cat >> "$COORD_RUN_DIR/plan.md" <<'EOF'
 ## Worktrees
 - feature-jwt (active) — JWT middleware work
 
@@ -106,8 +109,8 @@ cat >> plan.md <<'EOF'
 EOF
 
 # Spec for task-1
-mkdir -p staging
-cat > staging/task-1.md <<'EOF'
+mkdir -p "$COORD_RUN_DIR/staging"
+cat > "$COORD_RUN_DIR/staging/task-1.md" <<'EOF'
 ---
 worktree: feature-jwt
 ---
@@ -115,17 +118,17 @@ worktree: feature-jwt
 Add a Express middleware that validates JWT tokens against env JWT_SECRET.
 Reject requests with missing or invalid tokens. Commit on the worktree branch.
 EOF
-coord plan add staging/task-1.md
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-1.md"
 
-coord dispatch task-1
-coord wait
+uv run scripts/coord.py dispatch task-1
+uv run scripts/coord.py wait
 # wait for task-1 to complete
 
-coord summary task-1
+uv run scripts/coord.py summary task-1
 # read what was implemented to inform the test spec
 
 # Spec for task-2 (now writable with knowledge of task-1's outputs)
-cat > staging/task-2.md <<'EOF'
+cat > "$COORD_RUN_DIR/staging/task-2.md" <<'EOF'
 ---
 worktree: feature-jwt
 ---
@@ -137,14 +140,14 @@ Read src/middleware/auth.ts (committed in task-1). Add tests for:
 - expired token returns 401
 Commit on the worktree branch.
 EOF
-coord plan add staging/task-2.md
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-2.md"
 
-coord dispatch task-2
-coord wait
-coord summary task-2
+uv run scripts/coord.py dispatch task-2
+uv run scripts/coord.py wait
+uv run scripts/coord.py summary task-2
 
 # Spec for task-3, dispatch, wait
-cat > staging/task-3.md <<'EOF'
+cat > "$COORD_RUN_DIR/staging/task-3.md" <<'EOF'
 ---
 worktree: feature-jwt
 ---
@@ -152,15 +155,15 @@ worktree: feature-jwt
 Add a section to docs/auth.md describing the new JWT middleware,
 its env requirements, and how it integrates. Commit on the worktree branch.
 EOF
-coord plan add staging/task-3.md
-coord dispatch task-3
-coord wait
-coord summary task-3
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-3.md"
+uv run scripts/coord.py dispatch task-3
+uv run scripts/coord.py wait
+uv run scripts/coord.py summary task-3
 
 # All three tasks landed cleanly on feature-jwt; merge
-coord worktree merge feature-jwt
+uv run scripts/coord.py worktree merge feature-jwt
 
-coord finalize
+uv run scripts/coord.py finalize
 ```
 
 Key patterns:
@@ -178,12 +181,12 @@ Decomposition: starts as one investigation task; followups are spawned dynamical
 ### Orchestrator's actions
 
 ```bash
-coord init "investigate and fix flaky users.test.ts"
-cd ~/.cmux-coord/run-<id>/
+uv run scripts/coord.py init "investigate and fix flaky users.test.ts"
+export COORD_RUN_DIR=~/.cmux-coord/run-<id>
 
 # Initial investigation task: read-only, no worktree yet
-mkdir -p staging
-cat > staging/task-1.md <<'EOF'
+mkdir -p "$COORD_RUN_DIR/staging"
+cat > "$COORD_RUN_DIR/staging/task-1.md" <<'EOF'
 ---
 worktree: none
 ---
@@ -195,34 +198,34 @@ Identify why it's flaky. Write findings to summary.md.
 In result.json.followups, propose the next concrete task(s) needed to fix the issue.
 Write each followup spec to a new file under staging/ and reference its path.
 EOF
-coord plan add staging/task-1.md
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-1.md"
 
-coord dispatch task-1
-coord wait
+uv run scripts/coord.py dispatch task-1
+uv run scripts/coord.py wait
 
 # Read findings
-coord summary task-1
+uv run scripts/coord.py summary task-1
 # Suppose findings: "Test races on shared state in the in-memory user store. Need to reset between tests."
 
 # task-1's result.json.followups proposes:
 #   { spec: "staging/task-2.md", reason: "fix the test to reset shared state" }
 
 # Read the proposed spec
-cat staging/task-2.md
+cat "$COORD_RUN_DIR/staging/task-2.md"
 
 # Decide to register and dispatch (could also edit the spec, dedupe, or skip)
-coord plan add staging/task-2.md
-coord dispatch task-2
-coord wait
+uv run scripts/coord.py plan add "$COORD_RUN_DIR/staging/task-2.md"
+uv run scripts/coord.py dispatch task-2
+uv run scripts/coord.py wait
 
-coord summary task-2
+uv run scripts/coord.py summary task-2
 
 # task-2's result.json reports success and may propose more (e.g., investigate other tests for the same pattern)
 # Decide based on cost/benefit.
 
 # When the queue is empty and the user's request is satisfied:
-coord worktree merge fix-flaky-users-test  # if task-2 created this worktree
-coord finalize
+uv run scripts/coord.py worktree merge fix-flaky-users-test  # if task-2 created this worktree
+uv run scripts/coord.py finalize
 ```
 
 Key patterns:

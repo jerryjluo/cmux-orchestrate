@@ -158,6 +158,8 @@ Event types:
 
 ## Command reference
 
+> **Invocation.** The reference syntax below uses the conceptual short form `coord <subcommand>`. The actual command to type is `uv run scripts/coord.py <subcommand>` (run from the skill directory, or with an absolute path). uv reads the script's PEP 723 metadata to provision dependencies on first run.
+
 ### Run lifecycle
 
 ```
@@ -241,7 +243,11 @@ coord worker-init <run-dir> <task-id>
 
 ## Cwd convention
 
-All `coord` subcommands (except `init`, `runs`, `resume`, and `worker-init`) accept the run dir via the `COORD_RUN_DIR` env var, falling back to the current working directory. After `coord init`, `cd` into the printed run dir and stay there for the rest of the session. `coord runs` operates on `~/.cmux-coord/` directly; `coord resume <run-id>` resolves the run dir from its argument.
+All `coord` subcommands (except `init`, `runs`, `resume`, and `worker-init`) accept the run dir via the `COORD_RUN_DIR` env var, falling back to the current working directory.
+
+Because the recommended invocation `uv run scripts/coord.py …` uses a relative path, the orchestrator should stay in the skill directory and target the run with `export COORD_RUN_DIR=~/.cmux-coord/<run-id>` rather than `cd`-ing into the run dir. (`cd`-ing also works but only if you switch to absolute-path invocation: `uv run /abs/path/to/coord.py …`.)
+
+`coord runs` operates on `~/.cmux-coord/` directly; `coord resume <run-id>` resolves the run dir from its argument.
 
 ## Concurrency and safety
 

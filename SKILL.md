@@ -68,6 +68,18 @@ The orchestrator does not busy-loop. The pattern is:
 5. Repeat from 2 until the queue is empty and no tasks are running.
 6. **Finalize** — clean up worktrees, write run summary.
 
+## How to invoke `coord`
+
+The orchestrator CLI is a single Python script at `scripts/coord.py`, with dependencies declared via PEP 723 inline metadata. Run it with:
+
+```bash
+uv run scripts/coord.py <subcommand> [args...]
+```
+
+`uv` resolves the path relative to your cwd, so run it from the skill directory — or pass an absolute path from anywhere. uv builds and caches an ephemeral venv on first run; subsequent invocations are fast. **The only prerequisite is that `uv` is installed.**
+
+For readability, the rest of this document refers to the tool conceptually as `coord` (e.g., "after every `coord wait`"). The actual command to type is always `uv run scripts/coord.py <subcommand>`.
+
 ## Workflow
 
 ### Step 1: Initialize the run and capture intent
@@ -75,10 +87,16 @@ The orchestrator does not busy-loop. The pattern is:
 Initialize:
 
 ```bash
-coord init "<headline>" [--spec-file <path>] [--spec-stdin]
+uv run scripts/coord.py init "<headline>" [--spec-file <path>] [--spec-stdin]
 ```
 
-This creates `~/.cmux-coord/<run-id>/` with `run.json`, an empty `workflow.json`, an evolving `plan.md` skeleton, and a run-level `spec.md`. `cd` into the run directory; subsequent `coord` subcommands assume this cwd (or read `COORD_RUN_DIR`).
+This creates `~/.cmux-coord/<run-id>/` with `run.json`, an empty `workflow.json`, an evolving `plan.md` skeleton, and a run-level `spec.md`. Stay in the skill directory (so `scripts/coord.py` continues to resolve) and point subsequent subcommands at the run via the env var:
+
+```bash
+export COORD_RUN_DIR=~/.cmux-coord/<run-id>
+```
+
+(The run-id is printed by `init`. Subcommands also accept the env var inline, e.g. `COORD_RUN_DIR=… uv run scripts/coord.py wait`.)
 
 The script refuses to start if the base repo has uncommitted changes (override with `--force` only if the user explicitly says to).
 
@@ -100,7 +118,7 @@ Now write the task graph in `plan.md`. The plan should reference `spec.md` rathe
 For each task, write a spec file (anywhere convenient — typically `tasks/<task-id>/spec.md` or a staging path) and register it:
 
 ```bash
-coord plan add <path/to/spec.md> [--id <task-id>]
+uv run scripts/coord.py plan add <path/to/spec.md> [--id <task-id>]
 ```
 
 `plan add` copies the spec to `tasks/<id>/spec.md` (defaulting `<id>` to the filename stem) and marks the task `queued` in `workflow.json`.
@@ -116,8 +134,8 @@ If a task's worktree does not exist yet, create it via `coord worktree create <n
 To spawn workers for queued tasks:
 
 ```bash
-coord dispatch <task-id> [<task-id>...]   # explicit ids
-coord dispatch --all                       # every queued task that fits
+uv run scripts/coord.py dispatch <task-id> [<task-id>...]   # explicit ids
+uv run scripts/coord.py dispatch --all                       # every queued task that fits
 ```
 
 For each task, this creates a CMUX pane, registers it in `workflow.json`, and sends the bootstrap prompt. The worker `cd`s into its assigned worktree (or the base repo if `worktree: none`) and starts execution.
@@ -129,7 +147,7 @@ Concurrency cap: 3 simultaneous workers. Single-writer per worktree: at most one
 To block until something happens:
 
 ```bash
-coord wait [--timeout 1800]
+uv run scripts/coord.py wait [--timeout 1800]
 ```
 
 The command returns a structured event summary: tasks completed, tasks stalled, followups queued, slots freed, merges succeeded or failed. A single wait may return multiple events as a batch.
@@ -150,7 +168,7 @@ After waking:
 When the queue is empty, no tasks are running, and the user's request is satisfied:
 
 ```bash
-coord finalize
+uv run scripts/coord.py finalize
 ```
 
 This verifies every worktree is in `merged` or `abandoned` state. Any still-active worktrees are surfaced — decide per worktree whether to merge, abandon, or escalate. After resolution, the script removes worktrees and deletes their branches. A final run summary is written to `~/.cmux-coord/<run-id>/run-summary.md`.
@@ -163,18 +181,18 @@ If the user asks to pick up an earlier run instead of starting a fresh one, do n
 
 1. Find the run-id. If the user supplied one, use it. Otherwise:
    ```bash
-   coord runs --active     # active runs only (recommended)
-   coord runs              # everything
+   uv run scripts/coord.py runs --active     # active runs only (recommended)
+   uv run scripts/coord.py runs              # everything
    ```
    The table shows `RUN-ID`, created-at, task counts (`q/r/d/f` = queued/running/done/failed), last event time, and headline. Both flags are read-only.
 
 2. Print the resume briefing:
    ```bash
-   coord resume <run-id>
+   uv run scripts/coord.py resume <run-id>
    ```
    This validates the run dir, reconciles task state from on-disk evidence (heartbeat age, `done` markers, `status.json`), and prints the run-dir path, base branch, headline, spec/plan locations, tasks grouped by state with heartbeat ages on running/stalled ones, and worktree summary. It does **not** dispatch, cancel, kill panes, or merge.
 
-3. Point `coord` at the run dir for subsequent commands (the briefing prints this line):
+3. Point subsequent commands at the run dir (the briefing prints this line):
    ```bash
    export COORD_RUN_DIR=~/.cmux-coord/<run-id>
    ```
@@ -187,7 +205,7 @@ A worker pane that was alive when the previous orchestrator died is probably sti
 
 ## Helper commands
 
-All commands are subcommands of a single `coord` CLI at `scripts/coord` (added to `PATH` when the skill loads). It's a self-contained Python script run via `uv` (PEP 723 inline dependencies — no install step).
+All commands are subcommands of `scripts/coord.py`, invoked as `uv run scripts/coord.py <subcommand>`. The script is self-contained — uv reads its PEP 723 inline dependencies on first run, so there is no install step beyond having `uv` available. The table below uses the conceptual short form `coord <subcommand>`.
 
 | Command | Purpose |
 |---|---|
@@ -227,7 +245,7 @@ The structural safety net is that `coord dispatch` is always orchestrator-invoke
 A stall is a signal, not a verdict. The pane stays open, the slot stays held. To investigate:
 
 ```bash
-coord screen <task-id>
+uv run scripts/coord.py screen <task-id>
 ```
 
 This returns the worker's scrollback. Likely diagnoses:
@@ -253,7 +271,7 @@ The worker is supposed to commit before signaling done. If `done` arrives but `g
 
 ### scripts/
 
-A single Python file `coord` implementing every subcommand. Run via `uv` (PEP 723 inline `dependencies = ["click"]`); no install step. Wraps CMUX RPC, `git worktree`, and filesystem operations.
+A single Python file `coord.py` implementing every subcommand. Run via `uv run scripts/coord.py <subcommand>` (PEP 723 inline `dependencies = ["click"]`); no install step. Wraps CMUX RPC, `git worktree`, and filesystem operations.
 
 ### references/
 

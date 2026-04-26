@@ -1,13 +1,15 @@
-#!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["click>=8.1"]
 # ///
 """coord — orchestrator CLI for the cmux-orchestrate skill.
 
-Single Python entry point that replaces the coord-* bash scripts. Manages
-a "run" directory under ~/.cmux-coord/<run-id>/ and spawns/monitors worker
-agents in cmux panes against per-task git worktrees.
+Invoke via `uv run scripts/coord.py <subcommand>` from the skill directory,
+or `uv run /abs/path/to/coord.py …` from anywhere. uv reads the PEP 723
+metadata above to provision the click dependency on first run.
+
+Manages a "run" directory under ~/.cmux-coord/<run-id>/ and spawns/monitors
+worker agents in cmux panes against per-task git worktrees.
 
 All subcommands except `init` and `worker-init` assume cwd is the run dir
 (or COORD_RUN_DIR is set).
@@ -460,7 +462,7 @@ def _spawn_one(rd: Path, task_id: str) -> None:
     bootstrap = (
         f"env COORD_RUN_DIR={shquote(str(rd))} "
         f"COORD_TASK_ID={shquote(task_id)} "
-        f"{shquote(str(coord_bin))} worker-init "
+        f"uv run {shquote(str(coord_bin))} worker-init "
         f"{shquote(str(rd))} {shquote(task_id)}"
     )
 
