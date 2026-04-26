@@ -794,6 +794,220 @@ def finalize() -> None:
 
 
 # ===========================================================================
+# coord runs (list runs under ~/.cmux-coord/)
+# ===========================================================================
+
+def _rel_time(now: int, iso: str) -> str:
+    if not iso:
+        return ""
+    try:
+        delta = now - iso_to_epoch(iso)
+    except ValueError:
+        return ""
+    if delta < 60:
+        return f"{delta}s ago"
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+def _last_event_iso(events_log: Path) -> str:
+    if not events_log.exists() or events_log.stat().st_size == 0:
+        return ""
+    try:
+        with events_log.open("rb") as f:
+            f.seek(max(0, events_log.stat().st_size - 4096))
+            tail = f.read().decode(errors="replace")
+    except OSError:
+        return ""
+    lines = [ln for ln in tail.strip().splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    return lines[-1].split(" ", 1)[0]
+
+
+@cli.command()
+@click.option("--active", is_flag=True,
+              help="Show only runs with queued or running tasks.")
+@click.option("--json", "as_json", is_flag=True,
+              help="Output JSON instead of a table.")
+def runs(active: bool, as_json: bool) -> None:
+    """List all runs under ~/.cmux-coord/.
+
+    Read-only. Use to discover a run-id to pass to `coord resume`.
+    """
+    root = Path.home() / ".cmux-coord"
+    rows: list[dict] = []
+    if root.exists():
+        for rd in sorted(root.glob("run-*")):
+            run_json = rd / "run.json"
+            if not run_json.exists():
+                continue
+            try:
+                run = load_json(run_json)
+            except (json.JSONDecodeError, OSError):
+                continue
+            tasks: dict = {}
+            wf_path = rd / "workflow.json"
+            if wf_path.exists():
+                try:
+                    tasks = load_json(wf_path).get("tasks", {})
+                except (json.JSONDecodeError, OSError):
+                    tasks = {}
+            counts = {"queued": 0, "running": 0, "done": 0, "failed": 0}
+            for t in tasks.values():
+                st = t.get("state", "")
+                if st == "queued":
+                    counts["queued"] += 1
+                elif st in {"running", "stalled", "starting"}:
+                    counts["running"] += 1
+                elif st == "done":
+                    counts["done"] += 1
+                elif st == "failed":
+                    counts["failed"] += 1
+            if active and counts["queued"] == 0 and counts["running"] == 0:
+                continue
+            rows.append({
+                "run_id": run.get("run_id", rd.name),
+                "created_at": run.get("created_at", ""),
+                "headline": run.get("user_request", ""),
+                "counts": counts,
+                "last_event_at": _last_event_iso(rd / "events.log"),
+            })
+
+    rows.sort(key=lambda r: r["created_at"], reverse=True)
+
+    if as_json:
+        click.echo(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        click.echo("(no active runs)" if active else "(no runs)")
+        return
+
+    now = int(time.time())
+    headers = ("RUN-ID", "CREATED", "TASKS (q/r/d/f)", "LAST EVENT", "HEADLINE")
+    table: list[tuple[str, ...]] = [headers]
+    for r in rows:
+        c = r["counts"]
+        headline = r["headline"]
+        if len(headline) > 60:
+            headline = headline[:57] + "..."
+        table.append((
+            r["run_id"],
+            r["created_at"],
+            f"{c['queued']}/{c['running']}/{c['done']}/{c['failed']}",
+            _rel_time(now, r["last_event_at"]),
+            headline,
+        ))
+    widths = [max(len(row[i]) for row in table) for i in range(len(headers))]
+    for row in table:
+        click.echo("  ".join(cell.ljust(w) for cell, w in zip(row, widths)))
+
+
+# ===========================================================================
+# coord resume (read-only briefing for an existing run)
+# ===========================================================================
+
+@cli.command()
+@click.argument("run_id")
+def resume(run_id: str) -> None:
+    """Print a briefing for resuming an existing run.
+
+    Validates the run dir, reconciles task state from on-disk evidence
+    (heartbeat age, done markers, status.json), and prints everything a
+    fresh orchestrator needs to pick up. Does not dispatch, cancel, kill
+    panes, or touch worktrees.
+    """
+    rd = Path.home() / ".cmux-coord" / run_id
+    if not (rd / "run.json").exists():
+        click.echo(f"error: no run dir at {rd}", err=True)
+        sys.exit(1)
+
+    _reconcile(rd)
+
+    run = load_json(rd / "run.json")
+    workflow = load_json(rd / "workflow.json")
+
+    click.echo(f"Resumed {run['run_id']}")
+    click.echo(f"  run-dir:  {rd}")
+    click.echo(
+        f"  base:     {run['base_branch']} @ {run['base_sha'][:8]}  "
+        f"(repo: {run['base_repo_path']})"
+    )
+    click.echo(f"  headline: {run['user_request']}")
+    spec_path = rd / "spec.md"
+    plan_path = rd / "plan.md"
+    if spec_path.exists():
+        click.echo(f"  spec:     ./spec.md ({spec_path.stat().st_size} bytes)")
+    if plan_path.exists():
+        plan_age = _rel_time(int(time.time()),
+                             datetime.fromtimestamp(plan_path.stat().st_mtime,
+                                                    tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        click.echo(f"  plan:     ./plan.md (modified {plan_age})")
+    click.echo()
+
+    by_state: dict[str, list[tuple[str, dict]]] = {}
+    for tid, t in workflow["tasks"].items():
+        by_state.setdefault(t.get("state", "?"), []).append((tid, t))
+
+    now = int(time.time())
+    click.echo("Tasks:")
+    if not workflow["tasks"]:
+        click.echo("  (none)")
+    else:
+        order = ["queued", "starting", "running", "stalled", "done", "failed"]
+        seen = set()
+        for st in order:
+            items = by_state.get(st, [])
+            if not items:
+                continue
+            seen.add(st)
+            click.echo(f"  {st}:")
+            for tid, t in items:
+                extra = ""
+                if st in {"running", "stalled", "starting"}:
+                    sf = task_dir(rd, tid) / "status.json"
+                    if sf.exists():
+                        s = load_json(sf)
+                        upd = s.get("updated_at")
+                        msg = s.get("message", "")
+                        age = ""
+                        if upd:
+                            try:
+                                age = f"hb {now - iso_to_epoch(upd)}s"
+                            except ValueError:
+                                pass
+                        bits = [b for b in (age, msg) if b]
+                        if bits:
+                            extra = f"  ({', '.join(bits)})"
+                wt = t.get("worktree", "none")
+                click.echo(f"    {tid}  worktree={wt}{extra}")
+        for st, items in by_state.items():
+            if st in seen:
+                continue
+            click.echo(f"  {st}:")
+            for tid, t in items:
+                click.echo(f"    {tid}  worktree={t.get('worktree', 'none')}")
+    click.echo()
+
+    click.echo("Worktrees:")
+    if not workflow["worktrees"]:
+        click.echo("  (none)")
+    else:
+        for name, w in workflow["worktrees"].items():
+            click.echo(
+                f"  {name}  {w.get('state', '?')}  branch: {w.get('branch', '?')}"
+            )
+    click.echo()
+
+    click.echo("To continue, point coord at this run and re-read intent + plan:")
+    click.echo(f"  export COORD_RUN_DIR={rd}")
+    click.echo("  # read spec.md and plan.md, then `coord status` and `coord wait`")
+
+
+# ===========================================================================
 # coord worktree
 # ===========================================================================
 

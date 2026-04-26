@@ -170,6 +170,19 @@ coord status
 
 coord finalize
   Verify all tasks ended and worktrees resolved; write run-summary.md.
+
+coord runs [--active] [--json]
+  List all runs under ~/.cmux-coord/. Read-only. Columns: run-id,
+  created-at, task counts (queued/running/done/failed), last-event time,
+  headline. Use to discover a run-id to pass to `coord resume`.
+
+coord resume <run-id>
+  Read-only briefing for an existing run. Validates the run dir, runs the
+  same reconciliation pass as `coord wait` (heartbeat age, done markers,
+  status.json), then prints run-dir, base, headline, spec/plan locations,
+  tasks grouped by state, and worktree summary. Does not dispatch, cancel,
+  kill panes, or merge. Prints the `export COORD_RUN_DIR=...` line for
+  pointing subsequent commands at the run.
 ```
 
 ### Tasks
@@ -228,7 +241,7 @@ coord worker-init <run-dir> <task-id>
 
 ## Cwd convention
 
-All `coord` subcommands (except `init` and `worker-init`) accept the run dir via the `COORD_RUN_DIR` env var, falling back to the current working directory. After `coord init`, `cd` into the printed run dir and stay there for the rest of the session.
+All `coord` subcommands (except `init`, `runs`, `resume`, and `worker-init`) accept the run dir via the `COORD_RUN_DIR` env var, falling back to the current working directory. After `coord init`, `cd` into the printed run dir and stay there for the rest of the session. `coord runs` operates on `~/.cmux-coord/` directly; `coord resume <run-id>` resolves the run dir from its argument.
 
 ## Concurrency and safety
 

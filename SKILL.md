@@ -157,6 +157,34 @@ This verifies every worktree is in `merged` or `abandoned` state. Any still-acti
 
 **Never push to a remote.** The user pushes manually after reviewing the merged base branch. This is a hard rule.
 
+### Resuming an existing run
+
+If the user asks to pick up an earlier run instead of starting a fresh one, do not call `coord init`. The full state is on disk under `~/.cmux-coord/<run-id>/`, so resuming is a lookup, not a re-init.
+
+1. Find the run-id. If the user supplied one, use it. Otherwise:
+   ```bash
+   coord runs --active     # active runs only (recommended)
+   coord runs              # everything
+   ```
+   The table shows `RUN-ID`, created-at, task counts (`q/r/d/f` = queued/running/done/failed), last event time, and headline. Both flags are read-only.
+
+2. Print the resume briefing:
+   ```bash
+   coord resume <run-id>
+   ```
+   This validates the run dir, reconciles task state from on-disk evidence (heartbeat age, `done` markers, `status.json`), and prints the run-dir path, base branch, headline, spec/plan locations, tasks grouped by state with heartbeat ages on running/stalled ones, and worktree summary. It does **not** dispatch, cancel, kill panes, or merge.
+
+3. Point `coord` at the run dir for subsequent commands (the briefing prints this line):
+   ```bash
+   export COORD_RUN_DIR=~/.cmux-coord/<run-id>
+   ```
+
+4. **Re-read `spec.md` and `plan.md`.** This is non-negotiable. The briefing is a dashboard; `spec.md` is the immutable intent and `plan.md` is the task graph. A fresh orchestrator without them will make decisions that contradict the original plan.
+
+5. Then continue the normal loop — `coord status` for a fuller picture, `coord screen <task-id>` to investigate any stalled workers (they may simply have aged out their heartbeat because the previous orchestrator crashed, not because the worker is hung), `coord wait` to block on the next event, `coord dispatch` to push new work.
+
+A worker pane that was alive when the previous orchestrator died is probably still alive and writing heartbeats; reconcile will keep it as `running`. A pane that was killed externally will have aged out and show as `stalled` — investigate via `coord screen` before cancelling.
+
 ## Helper commands
 
 All commands are subcommands of a single `coord` CLI at `scripts/coord` (added to `PATH` when the skill loads). It's a self-contained Python script run via `uv` (PEP 723 inline dependencies — no install step).
@@ -176,6 +204,8 @@ All commands are subcommands of a single `coord` CLI at `scripts/coord` (added t
 | `coord worktree merge <name>` | Fast-forward or trivial 3-way merge; fail cleanly on conflict |
 | `coord worktree abandon <name>` | Remove worktree + delete branch |
 | `coord finalize` | Verify cleanup and write run summary |
+| `coord runs [--active] [--json]` | List runs under `~/.cmux-coord/` (read-only) |
+| `coord resume <run-id>` | Reconcile + briefing for an existing run (read-only) |
 | `coord worker-init` | Internal — invoked inside the spawned pane by `dispatch` |
 
 For full command details, see `references/protocol.md`.
