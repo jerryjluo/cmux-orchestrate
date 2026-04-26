@@ -1280,13 +1280,20 @@ def worker_init(rd_arg: Path, task_id: str) -> None:
         "updated_at": now_iso(),
     })
 
-    # Fork the heartbeat. The child survives execvp below and continues
-    # refreshing updated_at every 30s until the pane is killed.
+    # Fork the heartbeat. The child survives execvp below and refreshes
+    # updated_at every 30s. It self-terminates when its parent process
+    # dies: after execvp the parent is the claude TUI, so if claude exits
+    # for any reason (clean done, crash, pane kill) the child gets
+    # reparented (ppid changes, typically to PID 1) and breaks out.
+    # Worst-case orphan lifetime = HEARTBEAT_INTERVAL_SECONDS.
     pid = os.fork()
     if pid == 0:
+        initial_ppid = os.getppid()
         try:
             while True:
                 time.sleep(HEARTBEAT_INTERVAL_SECONDS)
+                if os.getppid() != initial_ppid:
+                    break
                 sf = td / "status.json"
                 if sf.exists():
                     try:
