@@ -516,12 +516,22 @@ def wait(timeout: int) -> None:
         click.echo(f"{now_iso()} wait-timeout no new events")
 
 
-def _surface_alive(surface_id: str) -> bool | None:
-    """Probe whether a cmux surface still exists.
+_SURFACE_DEAD_PATTERNS = ("not_found", "not a terminal")
 
-    Returns True if alive, False if cmux reports not_found, None if the
-    state is uncertain (cmux unreachable, timeout). Callers should only
-    mutate task state on a definitive False.
+
+def _surface_alive(surface_id: str) -> bool | None:
+    """Probe whether a cmux surface is usable as a worker target.
+
+    Returns True if it's a live terminal, False if cmux reports the surface
+    is gone or no longer a terminal, None if the state is uncertain (cmux
+    unreachable, timeout). Callers should only mutate task state on a
+    definitive False.
+
+    A surface that "exists but is not a terminal" counts as dead: the
+    worker pane has been replaced or torn down, so the orchestrator can
+    no longer read its scrollback or send signals to it. The heartbeat
+    may keep updating from a process orphaned by the lost terminal, so
+    surface state — not heartbeat freshness — is the authoritative signal.
     """
     if not surface_id:
         return None
@@ -534,7 +544,8 @@ def _surface_alive(surface_id: str) -> bool | None:
         return None
     if result.returncode == 0:
         return True
-    if "not_found" in (result.stderr or ""):
+    stderr = result.stderr or ""
+    if any(pat in stderr for pat in _SURFACE_DEAD_PATTERNS):
         return False
     return None
 
