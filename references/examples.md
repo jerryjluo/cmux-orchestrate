@@ -11,15 +11,15 @@ Decomposition: N read-only summarization tasks (parallelizable) + 1 dependent as
 ### Orchestrator's actions
 
 ```bash
-coord-init "summarize all markdown files and produce overview"
+coord init "summarize all markdown files and produce overview"
 cd ~/.cmux-coord/run-<id>/
 
 # Find the files (read-only operation; orchestrator can do this directly)
 ls *.md
 
-# For each file, write a spec
-mkdir -p tasks/task-1 tasks/task-2 tasks/task-3
-cat > tasks/task-1/spec.md <<'EOF'
+# Write a spec per file (anywhere convenient — e.g., a staging dir)
+mkdir -p staging
+cat > staging/task-1.md <<'EOF'
 ---
 worktree: none
 ---
@@ -27,7 +27,12 @@ worktree: none
 Read README.md in the base repo. Write a one-paragraph summary
 to summary.md. No code changes.
 EOF
-# ... similar for task-2, task-3
+# ... similar for task-2.md, task-3.md
+
+# Register each spec in the queue
+coord plan add staging/task-1.md
+coord plan add staging/task-2.md
+coord plan add staging/task-3.md
 
 # Update plan.md
 cat >> plan.md <<'EOF'
@@ -38,22 +43,20 @@ cat >> plan.md <<'EOF'
 - task-4: combine summaries into OVERVIEW — worktree none — depends on 1, 2, 3 — QUEUED
 EOF
 
-# Dispatch the parallel batch
-coord-spawn task-1
-coord-spawn task-2
-coord-spawn task-3
+# Dispatch the parallel batch (or use --all if no other queued tasks)
+coord dispatch task-1 task-2 task-3
 
 # Wait for them
-coord-wait
+coord wait
 # Output may be: task-completed task=task-1 / task-completed task=task-2 / ...
 
 # Read each summary
-coord-summary task-1
-coord-summary task-2
-coord-summary task-3
+coord summary task-1
+coord summary task-2
+coord summary task-3
 
 # Write the dependent assembly spec
-cat > tasks/task-4/spec.md <<'EOF'
+cat > staging/task-4.md <<'EOF'
 ---
 worktree: none
 ---
@@ -61,13 +64,14 @@ worktree: none
 Read the summary.md files from tasks 1-3 (paths listed below).
 Produce a combined OVERVIEW summary.md.
 EOF
+coord plan add staging/task-4.md
 
 # Update plan.md to mark 1-3 done, dispatch 4
-coord-spawn task-4
-coord-wait
+coord dispatch task-4
+coord wait
 
-coord-summary task-4
-coord-finalize
+coord summary task-4
+coord finalize
 ```
 
 Key patterns:
@@ -84,11 +88,11 @@ Decomposition: 3 tasks, all on the same worktree, run sequentially.
 ### Orchestrator's actions
 
 ```bash
-coord-init "implement JWT middleware with tests and docs"
+coord init "implement JWT middleware with tests and docs"
 cd ~/.cmux-coord/run-<id>/
 
-# Create the worktree up front
-coord-worktree create feature-jwt
+# Create the worktree up front (optional — coord dispatch will do it lazily)
+coord worktree create feature-jwt
 
 # Plan
 cat >> plan.md <<'EOF'
@@ -102,8 +106,8 @@ cat >> plan.md <<'EOF'
 EOF
 
 # Spec for task-1
-mkdir -p tasks/task-1
-cat > tasks/task-1/spec.md <<'EOF'
+mkdir -p staging
+cat > staging/task-1.md <<'EOF'
 ---
 worktree: feature-jwt
 ---
@@ -111,17 +115,17 @@ worktree: feature-jwt
 Add a Express middleware that validates JWT tokens against env JWT_SECRET.
 Reject requests with missing or invalid tokens. Commit on the worktree branch.
 EOF
+coord plan add staging/task-1.md
 
-coord-spawn task-1
-coord-wait
+coord dispatch task-1
+coord wait
 # wait for task-1 to complete
 
-coord-summary task-1
+coord summary task-1
 # read what was implemented to inform the test spec
 
 # Spec for task-2 (now writable with knowledge of task-1's outputs)
-mkdir -p tasks/task-2
-cat > tasks/task-2/spec.md <<'EOF'
+cat > staging/task-2.md <<'EOF'
 ---
 worktree: feature-jwt
 ---
@@ -133,14 +137,14 @@ Read src/middleware/auth.ts (committed in task-1). Add tests for:
 - expired token returns 401
 Commit on the worktree branch.
 EOF
+coord plan add staging/task-2.md
 
-coord-spawn task-2
-coord-wait
-coord-summary task-2
+coord dispatch task-2
+coord wait
+coord summary task-2
 
 # Spec for task-3, dispatch, wait
-mkdir -p tasks/task-3
-cat > tasks/task-3/spec.md <<'EOF'
+cat > staging/task-3.md <<'EOF'
 ---
 worktree: feature-jwt
 ---
@@ -148,14 +152,15 @@ worktree: feature-jwt
 Add a section to docs/auth.md describing the new JWT middleware,
 its env requirements, and how it integrates. Commit on the worktree branch.
 EOF
-coord-spawn task-3
-coord-wait
-coord-summary task-3
+coord plan add staging/task-3.md
+coord dispatch task-3
+coord wait
+coord summary task-3
 
 # All three tasks landed cleanly on feature-jwt; merge
-coord-worktree merge feature-jwt
+coord worktree merge feature-jwt
 
-coord-finalize
+coord finalize
 ```
 
 Key patterns:
@@ -173,12 +178,12 @@ Decomposition: starts as one investigation task; followups are spawned dynamical
 ### Orchestrator's actions
 
 ```bash
-coord-init "investigate and fix flaky users.test.ts"
+coord init "investigate and fix flaky users.test.ts"
 cd ~/.cmux-coord/run-<id>/
 
 # Initial investigation task: read-only, no worktree yet
-mkdir -p tasks/task-1
-cat > tasks/task-1/spec.md <<'EOF'
+mkdir -p staging
+cat > staging/task-1.md <<'EOF'
 ---
 worktree: none
 ---
@@ -188,46 +193,49 @@ Run the test 20 times: `npx vitest run test/api/users.test.ts --repeat=20`.
 Identify why it's flaky. Write findings to summary.md.
 
 In result.json.followups, propose the next concrete task(s) needed to fix the issue.
+Write each followup spec to a new file under staging/ and reference its path.
 EOF
+coord plan add staging/task-1.md
 
-coord-spawn task-1
-coord-wait
+coord dispatch task-1
+coord wait
 
 # Read findings
-coord-summary task-1
+coord summary task-1
 # Suppose findings: "Test races on shared state in the in-memory user store. Need to reset between tests."
 
 # task-1's result.json.followups proposes:
-#   { spec: "tasks/task-2/spec.md", reason: "fix the test to reset shared state" }
-# The followup spec was already written by task-1 to tasks/task-2/spec.md.
+#   { spec: "staging/task-2.md", reason: "fix the test to reset shared state" }
 
 # Read the proposed spec
-cat tasks/task-2/spec.md
+cat staging/task-2.md
 
-# Decide to dispatch (could also edit the spec, dedupe, or skip)
-coord-spawn task-2
-coord-wait
+# Decide to register and dispatch (could also edit the spec, dedupe, or skip)
+coord plan add staging/task-2.md
+coord dispatch task-2
+coord wait
 
-coord-summary task-2
+coord summary task-2
 
 # task-2's result.json reports success and may propose more (e.g., investigate other tests for the same pattern)
 # Decide based on cost/benefit.
 
 # When the queue is empty and the user's request is satisfied:
-coord-worktree merge fix-flaky-users-test  # if task-2 created this worktree
-coord-finalize
+coord worktree merge fix-flaky-users-test  # if task-2 created this worktree
+coord finalize
 ```
 
 Key patterns:
 - The first task is read-only investigation; it writes followup specs based on findings
-- The orchestrator reviews followups before dispatching (dedup, refine, or skip)
+- The orchestrator reviews followups before registering and dispatching (dedup, refine, or skip)
 - Worktrees are created lazily — only when a task that edits code runs
 - Dynamic — the task graph isn't planned upfront; it grows based on results
 
 ## Anti-patterns to avoid
 
-- **Don't run two tasks on the same worktree concurrently.** Single-writer enforcement will refuse it. Sequence them with `coord-wait` between dispatches.
-- **Don't skip `coord-wait` between dependent tasks.** Even if a task's `done` marker arrives quickly, you must `coord-wait` to update workflow.json state.
+- **Don't run two tasks on the same worktree concurrently.** Single-writer enforcement will refuse it (reported as `skipped` in `coord dispatch`). Sequence them with `coord wait` between dispatches.
+- **Don't skip `coord wait` between dependent tasks.** Even if a task's `done` marker arrives quickly, you must `coord wait` to update workflow.json state.
 - **Don't write specs that reference upstream outputs that don't exist yet.** A task spec should reference real, written paths from completed upstream tasks.
-- **Don't push or amend the base branch directly.** Only `coord-worktree merge` mutates the base.
+- **Don't push or amend the base branch directly.** Only `coord worktree merge` mutates the base.
 - **Don't read files in the user's repo to "help" — write a task spec instead.** The orchestrator's job is delegation, not investigation.
+- **Don't `coord dispatch --all` when ordering matters.** It will spawn every queued task that fits the cap, regardless of dependencies. Use explicit ids when sequencing.

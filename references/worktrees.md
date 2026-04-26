@@ -38,7 +38,7 @@ A worktree progresses through these states:
 ```
 
 - **active** — created, has at least zero or more tasks targeting it
-- **ready-to-merge** — `coord-worktree merge` was attempted but conflicts aborted it; the branch still exists in its conflicted-but-restorable state
+- **ready-to-merge** — `coord worktree merge` was attempted but conflicts aborted it; the branch still exists in its conflicted-but-restorable state
 - **merged** — successfully merged into the base; worktree and branch removed
 - **abandoned** — worktree and branch removed without merging
 
@@ -49,9 +49,9 @@ A worktree typically hosts **a sequence of related tasks**:
 1. Implement task: scaffolds the feature, writes initial code, commits
 2. Test task: runs in the same worktree, adds tests, fixes bugs found, commits
 3. Refine task (optional): polishes documentation, formatting, etc., commits
-4. Merge: `coord-worktree merge` runs cleanly because the work is now coherent
+4. Merge: `coord worktree merge` runs cleanly because the work is now coherent
 
-These tasks **must run sequentially** on the same worktree (single-writer enforcement). The orchestrator dispatches one, waits for `done`, then dispatches the next.
+These tasks **must run sequentially** on the same worktree (single-writer enforcement). The orchestrator dispatches one, waits for `done`, then dispatches the next. Note that `coord dispatch --all` will *report* (and skip) tasks blocked by single-writer — it won't queue them up — so for sequential pipelines, dispatch each one explicitly after `coord wait`.
 
 ## Parallel work across multiple worktrees
 
@@ -78,7 +78,7 @@ Cons:
 To attempt a merge:
 
 ```
-coord-worktree merge <name>
+coord worktree merge <name>
 ```
 
 The script:
@@ -112,7 +112,7 @@ Merge `cmux/<run-id>/<name>` into `<base-branch>` so it applies cleanly.
 5. Commit the resolution
 6. Write summary.md + result.json describing what conflicts existed and how they were resolved
 
-After this task succeeds, the orchestrator retries `coord-worktree merge <name>`, which should now succeed cleanly.
+After this task succeeds, the orchestrator retries `coord worktree merge <name>`, which should now succeed cleanly.
 ```
 
 The merge task is just another worker — same lifecycle, same protocol. The conflict resolution happens with a fresh Claude context, no orchestrator pollution.
@@ -123,9 +123,9 @@ If the user (or another process) commits to the base branch while a run is in pr
 
 ## Cleanup at finalize
 
-`coord-finalize` refuses to complete if any worktree is still in `active` or `ready-to-merge` state. Resolve each:
-- For done work: `coord-worktree merge`
-- For exploratory or failed work: `coord-worktree abandon`
+`coord finalize` refuses to complete if any worktree is still in `active` or `ready-to-merge` state. Resolve each:
+- For done work: `coord worktree merge`
+- For exploratory or failed work: `coord worktree abandon`
 
 After finalize, no `cmux/<run-id>/*` branches and no `<repo>.cmux-worktrees/*` directories remain.
 

@@ -39,8 +39,8 @@ If proposing followups, also **write the followup spec files** at the paths list
 - **Do not edit files outside the assigned worktree.** If `worktree: none` (read-only task), do not edit anything.
 - **Do not push to any remote.** All git operations are local.
 - **Do not modify other tasks' directories.** Only the orchestrator manages cross-task state.
-- **Do not call `coord-*` commands.** Those are orchestrator-side. This worker only writes its own artifacts.
-- **Do not change branch.** The coord-worker-init script placed this session on the correct worktree branch already.
+- **Do not call `coord` subcommands.** Those are orchestrator-side. This worker only writes its own artifacts.
+- **Do not change branch.** The `coord worker-init` bootstrap placed this session on the correct worktree branch already.
 - **Do not invoke another `claude` process** to delegate further. If the task is too large, declare a followup in result.json and let the orchestrator decide.
 
 ## Status updates (optional but useful)
@@ -76,7 +76,7 @@ This Claude Code session runs in **interactive mode** and will not exit on its o
 
    (`$COORD_TASK_DIR` is set in the worker environment. The `tmp + mv` pattern guarantees the orchestrator never reads a half-written marker.)
 
-5. **Wake the orchestrator** so it doesn't sit blocked in `coord-wait`:
+5. **Wake the orchestrator** so it doesn't sit blocked in `coord wait`:
 
    ```bash
    cmux wait-for -S coord-wakeup
